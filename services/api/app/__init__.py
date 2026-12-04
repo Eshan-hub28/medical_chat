@@ -1,0 +1,1 @@
+"""DocPedia FastAPI application package."""

@@ -10,10 +10,12 @@ node_modules/
 .next/
 out/
 dist/
+*.tsbuildinfo
 
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
 .venv/
 venv/
 .pytest_cache/
