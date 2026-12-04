@@ -1,0 +1,29 @@
+# Secrets & environment files (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+dist/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# AWS CDK
+cdk.out/
+*.js.map
+*.d.ts
+!infra/bin/*.d.ts
+
+# Downloaded raw medical datasets (large / licensed)
+data/raw/
+embed-out.json
