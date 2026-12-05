@@ -36,7 +36,48 @@ export interface HealthPayload {
   disclaimer: string;
 }
 
+interface RuntimeConfigPayload {
+  apiUrl?: string;
+}
+
 const DEFAULT_API_BASE_URL = "http://localhost:8000";
+
+function normalizeBaseUrl(url: string): string {
+  return url.trim().replace(/\/+$/, "");
+}
+
+async function resolveApiBaseUrl(explicitBaseUrl?: string): Promise<string> {
+  if (explicitBaseUrl && explicitBaseUrl.trim().length > 0) {
+    return normalizeBaseUrl(explicitBaseUrl);
+  }
+
+  const envApiUrl = process.env.NEXT_PUBLIC_API_URL;
+  if (envApiUrl && envApiUrl.trim().length > 0) {
+    return normalizeBaseUrl(envApiUrl);
+  }
+
+  try {
+    const configResponse = await fetch("/config.json", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+
+    if (configResponse.ok) {
+      const configData = (await configResponse.json()) as RuntimeConfigPayload;
+      if (
+        typeof configData?.apiUrl === "string" &&
+        configData.apiUrl.trim().length > 0
+      ) {
+        return normalizeBaseUrl(configData.apiUrl);
+      }
+    }
+  } catch {
+    // /config.json is optional locally; fall back to default local API URL.
+  }
+
+  return DEFAULT_API_BASE_URL;
+}
 
 export const CLINICAL_DISCLAIMER_TEXT =
   "Advisory Only (SR-6): DocPedia is a clinical decision-support and reference assistant " +
@@ -49,12 +90,11 @@ interface ClinicalStatusProps {
 }
 
 export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
-  const resolvedBaseUrl = (
-    apiBaseUrl ??
-    process.env.NEXT_PUBLIC_API_URL ??
-    DEFAULT_API_BASE_URL
-  ).replace(/\/+$/, "");
-
+  const [resolvedBaseUrl, setResolvedBaseUrl] = useState<string>(() => {
+    const initial =
+      apiBaseUrl ?? process.env.NEXT_PUBLIC_API_URL ?? DEFAULT_API_BASE_URL;
+    return normalizeBaseUrl(initial);
+  });
   const [health, setHealth] = useState<HealthPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
@@ -63,7 +103,10 @@ export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
     setIsLoading(true);
     setError(null);
     try {
-      const response = await fetch(`${resolvedBaseUrl}/health`, {
+      const targetBaseUrl = await resolveApiBaseUrl(apiBaseUrl);
+      setResolvedBaseUrl(targetBaseUrl);
+
+      const response = await fetch(`${targetBaseUrl}/health`, {
         method: "GET",
         headers: { Accept: "application/json" },
         cache: "no-store",
@@ -83,7 +126,7 @@ export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
     } finally {
       setIsLoading(false);
     }
-  }, [resolvedBaseUrl]);
+  }, [apiBaseUrl]);
 
   useEffect(() => {
     void checkHealth();
@@ -159,7 +202,8 @@ export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
                     </p>
                     <p className="text-xs">
                       Start the FastAPI backend on port 8000 or verify{" "}
-                      <code className="font-mono">NEXT_PUBLIC_API_URL</code>.
+                      <code className="font-mono">NEXT_PUBLIC_API_URL</code> or{" "}
+                      <code className="font-mono">/config.json</code>.
                     </p>
                   </AlertDescription>
                 </Alert>

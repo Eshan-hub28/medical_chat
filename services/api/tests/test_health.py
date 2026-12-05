@@ -3,6 +3,7 @@
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.lambda_handler import handler
 from app.main import create_app
 
 
@@ -70,3 +71,38 @@ def test_openapi_schema_exposes_health_endpoint() -> None:
     schema = response.json()
     assert "/health" in schema["paths"]
     assert "HealthResponse" in schema["components"]["schemas"]
+
+
+def test_lambda_handler_serves_health_over_http_api_v2() -> None:
+    event = {
+        "version": "2.0",
+        "routeKey": "GET /health",
+        "rawPath": "/health",
+        "rawQueryString": "",
+        "headers": {"accept": "application/json"},
+        "requestContext": {
+            "accountId": "718205845785",
+            "apiId": "test-api",
+            "domainName": "test.execute-api.ap-south-1.amazonaws.com",
+            "domainPrefix": "test",
+            "http": {
+                "method": "GET",
+                "path": "/health",
+                "protocol": "HTTP/1.1",
+                "sourceIp": "127.0.0.1",
+                "userAgent": "pytest",
+            },
+            "requestId": "req-1",
+            "routeKey": "GET /health",
+            "stage": "$default",
+            "time": "04/Dec/2026:17:00:00 +0000",
+            "timeEpoch": 1796403600000,
+        },
+        "isBase64Encoded": False,
+    }
+
+    result = handler(event, None)
+
+    assert result["statusCode"] == 200
+    assert '"status":"ok"' in result["body"] or '"status": "ok"' in result["body"]
+    assert "ap-south-1" in result["body"]

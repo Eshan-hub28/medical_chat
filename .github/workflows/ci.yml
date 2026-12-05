@@ -37,6 +37,8 @@ jobs:
         run: npm run typecheck
       - name: Run Vitest unit tests
         run: npm test
+      - name: Build static export
+        run: npm run build
 
   api-ci:
     runs-on: ubuntu-latest
@@ -56,3 +58,32 @@ jobs:
         run: ruff check .
       - name: Run pytest unit tests
         run: pytest -v
+
+  infra-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            infra/package-lock.json
+      - name: Build static web export for S3 asset bundling
+        working-directory: apps/web
+        run: |
+          npm ci
+          npm run build
+      - name: Install infra dependencies
+        working-directory: infra
+        run: npm ci
+      - name: Build CDK TypeScript
+        working-directory: infra
+        run: npm run build
+      - name: Run CDK Jest tests
+        working-directory: infra
+        run: npm test
+      - name: Synthesize CloudFormation template
+        working-directory: infra
+        run: npx cdk synth

@@ -4,7 +4,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import HomePage from "@/app/page";
 
 describe("DocPedia Clinical Workspace Status Page", () => {
+  const originalApiUrl = process.env.NEXT_PUBLIC_API_URL;
+
   afterEach(() => {
+    if (originalApiUrl === undefined) {
+      delete process.env.NEXT_PUBLIC_API_URL;
+    } else {
+      process.env.NEXT_PUBLIC_API_URL = originalApiUrl;
+    }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -26,9 +33,14 @@ describe("DocPedia Clinical Workspace Status Page", () => {
         "Advisory only (SR-6): DocPedia is a clinical decision-support and reference tool.",
     };
 
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => mockHealth,
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/config.json") {
+        return Promise.resolve({ ok: false, status: 404 });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => mockHealth,
+      });
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -74,8 +86,92 @@ describe("DocPedia Clinical Workspace Status Page", () => {
     expect(screen.getByText("amazon.titan-embed-text-v2:0")).toBeInTheDocument();
   });
 
+  it("reads runtime API URL from /config.json when NEXT_PUBLIC_API_URL is unset", async () => {
+    delete process.env.NEXT_PUBLIC_API_URL;
+
+    const mockHealth = {
+      status: "ok",
+      service: "docpedia-api",
+      version: "0.1.0",
+      environment: "chat-dev",
+      aws_region: "ap-south-1",
+      models: {
+        fast_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+        answer_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+        embedding_model: "amazon.titan-embed-text-v2:0",
+      },
+      advisory_only: true,
+      disclaimer: "Advisory only (SR-6).",
+    };
+
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/config.json") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ apiUrl: "https://api-dev.docpedia.example/" }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => mockHealth,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<HomePage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/environment: chat-dev/i)).toBeInTheDocument();
+    });
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://api-dev.docpedia.example/health",
+      expect.objectContaining({ method: "GET" })
+    );
+  });
+
+  it("prefers NEXT_PUBLIC_API_URL over /config.json", async () => {
+    process.env.NEXT_PUBLIC_API_URL = "https://override.docpedia.example/";
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        status: "ok",
+        service: "docpedia-api",
+        version: "0.1.0",
+        environment: "chat-dev",
+        aws_region: "ap-south-1",
+        models: {
+          fast_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+          answer_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+          embedding_model: "amazon.titan-embed-text-v2:0",
+        },
+        advisory_only: true,
+        disclaimer: "Advisory only (SR-6).",
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<HomePage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/status: ok/i)).toBeInTheDocument();
+    });
+
+    expect(fetchMock).not.toHaveBeenCalledWith("/config.json", expect.anything());
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://override.docpedia.example/health",
+      expect.objectContaining({ method: "GET" })
+    );
+  });
+
   it("shows a graceful error alert when GET /health fails", async () => {
-    const fetchMock = vi.fn().mockRejectedValue(new Error("Connection refused"));
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/config.json") {
+        return Promise.resolve({ ok: false, status: 404 });
+      }
+      return Promise.reject(new Error("Connection refused"));
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     render(<HomePage />);

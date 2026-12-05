@@ -44,6 +44,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/openapi.json",
         docs_url="/docs",
         redoc_url="/redoc",
+        # Disable FastAPI native OTel ASGI wrapper until explicit OTel SDK setup is added
+        telemetry={"tracing": False, "metrics": False, "logs": False},
     )
 
     application.add_middleware(
