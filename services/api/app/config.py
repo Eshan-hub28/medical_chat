@@ -56,6 +56,14 @@ class Settings(BaseSettings):
         default_factory=_default_local_auth_db_path,
         alias="LOCAL_AUTH_DB_PATH",
     )
+    database_url: str = Field(
+        default="postgresql://docpedia:docpedia_local_dev@localhost:5433/docpedia",
+        alias="DATABASE_URL",
+    )
+    enable_diagnosis_cds: bool = Field(
+        default=False,
+        alias="ENABLE_DIAGNOSIS_CDS",
+    )
 
     clinical_disclaimer: str = (
         "Advisory only (SR-6): DocPedia is a clinical decision-support and reference "

@@ -99,3 +99,17 @@ class AuthAuditEvent(BaseModel):
     state_medical_council: str | None = None
     reason: str | None = None
     created_at: str
+
+
+class ClinicalAuditEvent(BaseModel):
+    """Non-PHI audit entry for clinical chat and calculator invocations."""
+
+    sub: str
+    event_sk: str
+    event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"]
+    actor_sub: str
+    index_version: str
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    honesty_flags: list[str] = Field(default_factory=list)
+    latency_ms: int
+    created_at: str

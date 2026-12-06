@@ -7,7 +7,7 @@
   "executionEnvironments": [
     {
       "root": "services/api",
-      "extraPaths": ["services/api"]
+      "extraPaths": ["services/api", "services"]
     }
   ]
 }

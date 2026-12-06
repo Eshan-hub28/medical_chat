@@ -35,4 +35,7 @@ select = ["E", "F", "I", "UP", "B"]
 venvPath = "."
 venv = ".venv"
 pythonVersion = "3.12"
-extraPaths = ["."]
+extraPaths = [".", ".."]
+
+[tool.mypy]
+mypy_path = ".."

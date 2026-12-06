@@ -1,6 +1,6 @@
 """FastAPI entrypoint, health check, and doctor authentication/verification routes."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +12,7 @@ from app.auth import (
     require_clinical_reviewer,
     require_verified_doctor,
 )
+from app.clinical_routes import build_default_orchestrator, create_clinical_router
 from app.config import Settings, get_settings
 from app.models import (
     DoctorIdentity,
@@ -57,6 +58,7 @@ class ClinicalAccessStatusResponse(BaseModel):
 def create_app(
     settings: Settings | None = None,
     repository: DoctorAuthRepository | None = None,
+    orchestrator: Any = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -76,6 +78,9 @@ def create_app(
     )
 
     application.state.auth_repository = repository or build_repository(resolved_settings)
+    application.state.clinical_orchestrator = orchestrator or build_default_orchestrator(
+        resolved_settings
+    )
 
     application.add_middleware(
         CORSMiddleware,
@@ -206,6 +211,8 @@ def create_app(
             specialty=verified_profile.specialty,
             annual_reverify_due=verified_profile.annual_reverify_due,
         )
+
+    application.include_router(create_clinical_router())
 
     return application
 

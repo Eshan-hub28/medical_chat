@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from app.config import Settings
-from app.models import AuthAuditEvent, DoctorProfile, VerificationStatus
+from app.models import AuthAuditEvent, ClinicalAuditEvent, DoctorProfile, VerificationStatus
 
 
 def _utc_now() -> datetime:
@@ -45,6 +46,19 @@ class DoctorAuthRepository(Protocol):
     ) -> DoctorProfile | None: ...
 
     def list_audit_events(self, sub: str) -> list[AuthAuditEvent]: ...
+
+    def record_clinical_audit(
+        self,
+        *,
+        sub: str,
+        event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"],
+        index_version: str,
+        cited_chunk_ids: list[str],
+        honesty_flags: list[str],
+        latency_ms: int,
+    ) -> ClinicalAuditEvent: ...
+
+    def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]: ...
 
 
 class SqliteDoctorAuthRepository:
@@ -85,6 +99,22 @@ class SqliteDoctorAuthRepository:
                     verification_status TEXT NOT NULL,
                     state_medical_council TEXT,
                     reason TEXT,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (sub, event_sk)
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS clinical_audit (
+                    sub TEXT NOT NULL,
+                    event_sk TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    actor_sub TEXT NOT NULL,
+                    index_version TEXT NOT NULL,
+                    cited_chunk_ids_json TEXT NOT NULL,
+                    honesty_flags_json TEXT NOT NULL,
+                    latency_ms INTEGER NOT NULL,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (sub, event_sk)
                 )
@@ -248,6 +278,73 @@ class SqliteDoctorAuthRepository:
         ).fetchall()
         return [AuthAuditEvent(**dict(r)) for r in rows]
 
+    def record_clinical_audit(
+        self,
+        *,
+        sub: str,
+        event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"],
+        index_version: str,
+        cited_chunk_ids: list[str],
+        honesty_flags: list[str],
+        latency_ms: int,
+    ) -> ClinicalAuditEvent:
+        now_iso = _iso(_utc_now())
+        event = ClinicalAuditEvent(
+            sub=sub,
+            event_sk=f"{now_iso}#CLINICAL#{uuid4().hex[:8]}",
+            event_type=event_type,
+            actor_sub=sub,
+            index_version=index_version,
+            cited_chunk_ids=list(cited_chunk_ids),
+            honesty_flags=list(honesty_flags),
+            latency_ms=int(latency_ms),
+            created_at=now_iso,
+        )
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO clinical_audit (
+                    sub, event_sk, event_type, actor_sub, index_version,
+                    cited_chunk_ids_json, honesty_flags_json, latency_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.sub,
+                    event.event_sk,
+                    event.event_type,
+                    event.actor_sub,
+                    event.index_version,
+                    json.dumps(event.cited_chunk_ids),
+                    json.dumps(event.honesty_flags),
+                    event.latency_ms,
+                    event.created_at,
+                ),
+            )
+        return event
+
+    def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]:
+        rows = self._conn.execute(
+            "SELECT * FROM clinical_audit WHERE sub = ? ORDER BY event_sk ASC",
+            (sub,),
+        ).fetchall()
+        results: list[ClinicalAuditEvent] = []
+        for row in rows:
+            d = dict(row)
+            results.append(
+                ClinicalAuditEvent(
+                    sub=d["sub"],
+                    event_sk=d["event_sk"],
+                    event_type=d["event_type"],
+                    actor_sub=d["actor_sub"],
+                    index_version=d["index_version"],
+                    cited_chunk_ids=json.loads(d["cited_chunk_ids_json"]),
+                    honesty_flags=json.loads(d["honesty_flags_json"]),
+                    latency_ms=d["latency_ms"],
+                    created_at=d["created_at"],
+                )
+            )
+        return results
+
     def _insert_audit(self, event: AuthAuditEvent) -> None:
         self._conn.execute(
             """
@@ -279,7 +376,7 @@ class DynamoDoctorAuthRepository:
         audit_table_name: str,
         region_name: str,
     ) -> None:
-        import boto3  # type: ignore[import-not-found]  # Provided by AWS Lambda runtime
+        import boto3  # type: ignore[import-not-found, import-untyped]  # Lambda runtime
 
         ddb: Any = boto3.resource("dynamodb", region_name=region_name)
         self._profiles_table = ddb.Table(profiles_table_name)
@@ -383,7 +480,48 @@ class DynamoDoctorAuthRepository:
             KeyConditionExpression="sub = :s",
             ExpressionAttributeValues={":s": sub},
         )
-        return [AuthAuditEvent(**item) for item in resp.get("Items", [])]
+        return [
+            AuthAuditEvent(**item)
+            for item in resp.get("Items", [])
+            if item.get("event_type")
+            in {"VERIFICATION_SUBMITTED", "VERIFICATION_APPROVED", "VERIFICATION_REJECTED"}
+        ]
+
+    def record_clinical_audit(
+        self,
+        *,
+        sub: str,
+        event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"],
+        index_version: str,
+        cited_chunk_ids: list[str],
+        honesty_flags: list[str],
+        latency_ms: int,
+    ) -> ClinicalAuditEvent:
+        now_iso = _iso(_utc_now())
+        event = ClinicalAuditEvent(
+            sub=sub,
+            event_sk=f"{now_iso}#CLINICAL#{uuid4().hex[:8]}",
+            event_type=event_type,
+            actor_sub=sub,
+            index_version=index_version,
+            cited_chunk_ids=list(cited_chunk_ids),
+            honesty_flags=list(honesty_flags),
+            latency_ms=int(latency_ms),
+            created_at=now_iso,
+        )
+        self._audit_table.put_item(Item=event.model_dump())
+        return event
+
+    def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]:
+        resp = self._audit_table.query(
+            KeyConditionExpression="sub = :s",
+            ExpressionAttributeValues={":s": sub},
+        )
+        return [
+            ClinicalAuditEvent(**item)
+            for item in resp.get("Items", [])
+            if item.get("event_type") in {"CLINICAL_QUERY", "CALCULATOR_EXECUTION"}
+        ]
 
     def _write_audit(self, event: AuthAuditEvent) -> None:
         self._audit_table.put_item(Item=event.model_dump())
