@@ -1,4 +1,4 @@
-services:
+﻿services:
   postgres:
     image: pgvector/pgvector:pg16
     container_name: docpedia-postgres
@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-docpedia_local_dev}
       POSTGRES_DB: ${POSTGRES_DB:-docpedia}
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - pgvector_data:/var/lib/postgresql/data
     healthcheck:
@@ -17,7 +17,11 @@ services:
       timeout: 5s
       retries: 5
 
+  # Deferred until corpus/query volume requires OpenSearch (Execution Plan Section 6.2).
+  # Phase 1 uses pgvector + tsvector hybrid search in PostgreSQL first.
+  # Start optionally with: docker compose --profile opensearch up -d
   opensearch:
+    profiles: ["opensearch"]
     image: opensearchproject/opensearch:2.17.1
     container_name: docpedia-opensearch
     restart: unless-stopped

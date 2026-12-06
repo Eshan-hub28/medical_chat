@@ -19,6 +19,7 @@ __pycache__/
 .venv/
 venv/
 .pytest_cache/
+.ruff_cache/
 
 # AWS CDK
 cdk.out/
@@ -26,6 +27,7 @@ cdk.out/
 *.d.ts
 !infra/bin/*.d.ts
 
-# Downloaded raw medical datasets (large / licensed)
+# Downloaded raw & parsed medical datasets (large / licensed)
 data/raw/
+data/parsed/
 embed-out.json
