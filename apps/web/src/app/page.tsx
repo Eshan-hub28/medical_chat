@@ -1,10 +1,5 @@
-import { ClinicalStatus } from "@/components/clinical-status";
-import { WorkspaceShell } from "@/components/workspace-shell";
+import { AuthWorkspace } from "@/components/auth-workspace";
 
 export default function HomePage() {
-  return (
-    <WorkspaceShell>
-      <ClinicalStatus />
-    </WorkspaceShell>
-  );
+  return <AuthWorkspace />;
 }

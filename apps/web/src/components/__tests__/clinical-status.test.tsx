@@ -133,22 +133,32 @@ describe("DocPedia Clinical Workspace Status Page", () => {
   it("prefers NEXT_PUBLIC_API_URL over /config.json", async () => {
     process.env.NEXT_PUBLIC_API_URL = "https://override.docpedia.example/";
 
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        status: "ok",
-        service: "docpedia-api",
-        version: "0.1.0",
-        environment: "chat-dev",
-        aws_region: "ap-south-1",
-        models: {
-          fast_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
-          answer_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
-          embedding_model: "amazon.titan-embed-text-v2:0",
-        },
-        advisory_only: true,
-        disclaimer: "Advisory only (SR-6).",
-      }),
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/config.json") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            apiUrl: "https://config-ignored.docpedia.example",
+          }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: async () => ({
+          status: "ok",
+          service: "docpedia-api",
+          version: "0.1.0",
+          environment: "chat-dev",
+          aws_region: "ap-south-1",
+          models: {
+            fast_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+            answer_model: "in.anthropic.claude-haiku-4-5-20251001-v1:0",
+            embedding_model: "amazon.titan-embed-text-v2:0",
+          },
+          advisory_only: true,
+          disclaimer: "Advisory only (SR-6).",
+        }),
+      });
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -158,7 +168,10 @@ describe("DocPedia Clinical Workspace Status Page", () => {
       expect(screen.getByText(/status: ok/i)).toBeInTheDocument();
     });
 
-    expect(fetchMock).not.toHaveBeenCalledWith("/config.json", expect.anything());
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      "https://config-ignored.docpedia.example/health",
+      expect.anything()
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       "https://override.docpedia.example/health",
       expect.objectContaining({ method: "GET" })

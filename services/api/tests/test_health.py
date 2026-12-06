@@ -1,5 +1,8 @@
 """Unit tests for DocPedia API health and configuration."""
 
+import asyncio
+from typing import Any, cast
+
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -101,7 +104,13 @@ def test_lambda_handler_serves_health_over_http_api_v2() -> None:
         "isBase64Encoded": False,
     }
 
-    result = handler(event, None)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        result = handler(event, cast(Any, None))
+    finally:
+        loop.close()
+        asyncio.set_event_loop(None)
 
     assert result["statusCode"] == 200
     assert '"status":"ok"' in result["body"] or '"status": "ok"' in result["body"]

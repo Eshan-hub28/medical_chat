@@ -1,16 +1,23 @@
 import {
   BookOpen,
   Calculator,
+  CheckCircle2,
   CheckSquare,
+  Clock,
   FileCheck2,
   Languages,
+  Lock,
+  LogOut,
   Pill,
+  ShieldAlert,
   ShieldCheck,
   Stethoscope,
   UserCheck,
 } from "lucide-react";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -19,16 +26,21 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
+export type VerificationStatus =
+  | "UNVERIFIED"
+  | "PENDING"
+  | "VERIFIED"
+  | "REJECTED";
+
 interface WorkspaceShellProps {
   children: React.ReactNode;
+  doctorEmail?: string | null;
+  verificationStatus?: VerificationStatus | null;
+  isAuthenticated?: boolean;
+  onSignOut?: () => void;
+  idleWarningSecondsLeft?: number | null;
+  onExtendSession?: () => void;
 }
-
-const NAV_ITEMS = [
-  { label: "Clinical Status", icon: ShieldCheck, active: true },
-  { label: "Clinical Q&A (Phase 1)", icon: Stethoscope, active: false },
-  { label: "Drug Safety (Phase 1)", icon: Pill, active: false },
-  { label: "Calculators (Phase 1)", icon: Calculator, active: false },
-];
 
 const STARTER_SOURCES = [
   { name: "openFDA", scope: "Drug labels & safety" },
@@ -37,7 +49,55 @@ const STARTER_SOURCES = [
   { name: "WHO IRIS", scope: "Global guidelines" },
 ];
 
-export function WorkspaceShell({ children }: WorkspaceShellProps) {
+function statusBadgeMeta(status: VerificationStatus) {
+  switch (status) {
+    case "VERIFIED":
+      return {
+        label: "Verified Doctor",
+        variant: "success" as const,
+        Icon: CheckCircle2,
+      };
+    case "PENDING":
+      return {
+        label: "Verification Pending",
+        variant: "warning" as const,
+        Icon: Clock,
+      };
+    case "REJECTED":
+      return {
+        label: "Verification Rejected",
+        variant: "destructive" as const,
+        Icon: ShieldAlert,
+      };
+    default:
+      return {
+        label: "Unverified Account",
+        variant: "secondary" as const,
+        Icon: ShieldAlert,
+      };
+  }
+}
+
+export function WorkspaceShell({
+  children,
+  doctorEmail,
+  verificationStatus,
+  isAuthenticated = false,
+  onSignOut,
+  idleWarningSecondsLeft = null,
+  onExtendSession,
+}: WorkspaceShellProps) {
+  const isVerifiedDoctor = verificationStatus === "VERIFIED";
+  const badgeMeta = verificationStatus
+    ? statusBadgeMeta(verificationStatus)
+    : null;
+
+  const clinicalModules = [
+    { label: "Clinical Q&A", icon: Stethoscope },
+    { label: "Drug Safety", icon: Pill },
+    { label: "Calculators", icon: Calculator },
+  ];
+
   return (
     <div className="flex min-h-screen flex-col bg-background text-foreground">
       <a
@@ -58,7 +118,7 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
                 <span className="text-base font-bold tracking-tight text-foreground">
                   DocPedia
                 </span>
-                <Badge variant="secondary">Phase 0 Foundation</Badge>
+                <Badge variant="secondary">Phase 1 · Auth &amp; Gate</Badge>
               </div>
               <p className="text-xs text-muted-foreground">
                 Doctor-Only Clinical Decision Support Workspace
@@ -68,17 +128,68 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
 
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline">
-              <UserCheck aria-hidden="true" />
-              <span>Patient Context: None Selected</span>
-            </Badge>
-            <Badge variant="outline">
               <Languages aria-hidden="true" />
               <span>Language: English (MVP)</span>
             </Badge>
-            <Badge variant="warning">Advisory Only · Clinician Verified</Badge>
+
+            {isAuthenticated && doctorEmail ? (
+              <>
+                <Badge variant="outline">
+                  <UserCheck aria-hidden="true" />
+                  <span>{doctorEmail}</span>
+                </Badge>
+                {badgeMeta ? (
+                  <Badge variant={badgeMeta.variant}>
+                    <badgeMeta.Icon aria-hidden="true" />
+                    <span>{badgeMeta.label}</span>
+                  </Badge>
+                ) : null}
+                {onSignOut ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={onSignOut}
+                    aria-label="Sign out of DocPedia"
+                  >
+                    <LogOut aria-hidden="true" />
+                    <span>Sign Out</span>
+                  </Button>
+                ) : null}
+              </>
+            ) : (
+              <Badge variant="warning">Advisory Only · Sign-In Required</Badge>
+            )}
           </div>
         </div>
       </header>
+
+      {idleWarningSecondsLeft !== null && isAuthenticated ? (
+        <div className="mx-auto mt-4 w-full max-w-7xl px-4 sm:px-6">
+          <Alert variant="advisory">
+            <Clock aria-hidden="true" />
+            <AlertTitle>Session Timeout Warning (15-Minute Idle Policy)</AlertTitle>
+            <AlertDescription className="flex w-full flex-wrap items-center justify-between gap-3">
+              <span>
+                Your clinical session will expire in{" "}
+                <strong>{Math.max(1, Math.ceil(idleWarningSecondsLeft / 60))}</strong>{" "}
+                minute(s) due to inactivity.
+              </span>
+              <div className="flex items-center gap-2">
+                {onExtendSession ? (
+                  <Button size="sm" onClick={onExtendSession}>
+                    Stay Signed In
+                  </Button>
+                ) : null}
+                {onSignOut ? (
+                  <Button variant="outline" size="sm" onClick={onSignOut}>
+                    Sign Out Now
+                  </Button>
+                ) : null}
+              </div>
+            </AlertDescription>
+          </Alert>
+        </div>
+      ) : null}
 
       <div className="mx-auto grid w-full max-w-7xl flex-1 grid-cols-1 gap-6 px-4 py-6 sm:px-6 lg:grid-cols-12">
         <nav
@@ -89,33 +200,54 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
             <CardHeader>
               <CardTitle className="text-sm">Workspace Modules</CardTitle>
               <CardDescription className="text-xs">
-                Priority specialties: General Medicine, Pediatrics, Diabetology &amp;
-                Cardiology
+                {isVerifiedDoctor
+                  ? "Verified clinician access enabled"
+                  : "Clinical tools locked until NMC/SMC verification (SR-11)"}
               </CardDescription>
             </CardHeader>
             <CardContent>
               <ul className="flex flex-col gap-1.5">
-                {NAV_ITEMS.map((item) => {
-                  const Icon = item.icon;
+                <li>
+                  <a
+                    href="#main-content"
+                    aria-current="page"
+                    className="flex items-center gap-2.5 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
+                  >
+                    <ShieldCheck className="size-4" aria-hidden="true" />
+                    <span>Clinical Status &amp; Auth</span>
+                  </a>
+                </li>
+                {clinicalModules.map((mod) => {
+                  const Icon = mod.icon;
                   return (
-                    <li key={item.label}>
-                      {item.active ? (
-                        <a
-                          href="#main-content"
-                          aria-current="page"
-                          className="flex items-center gap-2.5 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
+                    <li key={mod.label}>
+                      {isVerifiedDoctor ? (
+                        <button
+                          type="button"
+                          className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-left text-sm font-medium text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                         >
-                          <Icon className="size-4" aria-hidden="true" />
-                          <span>{item.label}</span>
-                        </a>
+                          <span className="flex items-center gap-2.5">
+                            <Icon className="size-4 text-primary" aria-hidden="true" />
+                            <span>{mod.label}</span>
+                          </span>
+                          <Badge variant="success">Unlocked</Badge>
+                        </button>
                       ) : (
-                        <span
+                        <button
+                          type="button"
+                          disabled
                           aria-disabled="true"
-                          className="flex items-center gap-2.5 rounded-md px-3 py-2 text-sm text-muted-foreground opacity-75"
+                          className="flex w-full cursor-not-allowed items-center justify-between gap-2 rounded-md px-3 py-2 text-left text-sm text-muted-foreground opacity-70"
                         >
-                          <Icon className="size-4" aria-hidden="true" />
-                          <span>{item.label}</span>
-                        </span>
+                          <span className="flex items-center gap-2.5">
+                            <Icon className="size-4" aria-hidden="true" />
+                            <span>{mod.label}</span>
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-xs">
+                            <Lock className="size-3" aria-hidden="true" />
+                            <span>Locked</span>
+                          </span>
+                        </button>
                       )}
                     </li>
                   );
@@ -153,11 +285,12 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
         >
           <div className="flex flex-col gap-1">
             <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              Clinical Workspace Status
+              Clinical Workspace &amp; Doctor Verification
             </h1>
             <p className="text-sm text-muted-foreground">
-              Verify backend connectivity, India data-residency configuration, and
-              clinical governance safeguards before enabling Phase 1 clinical Q&amp;A.
+              Doctor-only clinical decision support secured with mandatory TOTP MFA,
+              15-minute idle sessions, and NMC / State Medical Council credential
+              verification (SR-11).
             </p>
           </div>
           {children}
@@ -182,6 +315,16 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
             <CardContent>
               <ul className="flex flex-col gap-2.5 text-xs text-foreground">
                 <li className="flex items-start gap-2">
+                  <ShieldCheck
+                    className="mt-0.5 size-3.5 shrink-0 text-primary"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    <strong>SR-11 Scope Guard:</strong> Licensed medical
+                    professionals verified via NMC / State Medical Council only.
+                  </span>
+                </li>
+                <li className="flex items-start gap-2">
                   <CheckSquare
                     className="mt-0.5 size-3.5 shrink-0 text-primary"
                     aria-hidden="true"
@@ -199,16 +342,6 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
                   <span>
                     <strong>FR-36:</strong> Deterministic Python calculators only;
                     LLMs never perform arithmetic.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <ShieldCheck
-                    className="mt-0.5 size-3.5 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    <strong>India Residency:</strong> Amazon Bedrock inference
-                    confined to <code className="font-mono">ap-south-1</code>.
                   </span>
                 </li>
               </ul>

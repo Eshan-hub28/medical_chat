@@ -1,10 +1,16 @@
 """Application configuration via Pydantic v2 settings."""
 
+import os
+import tempfile
 from functools import lru_cache
 from typing import Annotated
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+def _default_local_auth_db_path() -> str:
+    return os.path.join(tempfile.gettempdir(), "docpedia_local_auth.db")
 
 
 class Settings(BaseSettings):
@@ -39,6 +45,16 @@ class Settings(BaseSettings):
     bedrock_embedding_model_id: str = Field(
         default="amazon.titan-embed-text-v2:0",
         alias="BEDROCK_EMBEDDING_MODEL_ID",
+    )
+
+    # Cognito & DynamoDB configuration (empty in local dev -> SQLite fallback)
+    cognito_user_pool_id: str = Field(default="", alias="COGNITO_USER_POOL_ID")
+    cognito_client_id: str = Field(default="", alias="COGNITO_CLIENT_ID")
+    doctor_profiles_table: str = Field(default="", alias="DOCTOR_PROFILES_TABLE")
+    auth_audit_table: str = Field(default="", alias="AUTH_AUDIT_TABLE")
+    local_auth_db_path: str = Field(
+        default_factory=_default_local_auth_db_path,
+        alias="LOCAL_AUTH_DB_PATH",
     )
 
     clinical_disclaimer: str = (

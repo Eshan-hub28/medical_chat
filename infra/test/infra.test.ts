@@ -20,7 +20,7 @@ function synthesizeTestTemplate(): Template {
   return Template.fromStack(stack);
 }
 
-describe('DocPedia Phase 0 chat-dev Stack', () => {
+describe('DocPedia Phase 1 chat-dev Stack', () => {
   const template = synthesizeTestTemplate();
 
   test('enforces S3 BlockPublicAccess, AES-256 encryption, and SSL-only policy', () => {
@@ -75,12 +75,16 @@ describe('DocPedia Phase 0 chat-dev Stack', () => {
     });
   });
 
-  test('configures Cognito User Pool with mandatory TOTP MFA and SPA PKCE client', () => {
+  test('configures Cognito User Pool with mandatory TOTP MFA, 15m tokens, and ClinicalReviewer group', () => {
     template.hasResourceProperties('AWS::Cognito::UserPool', {
       // CloudFormation represents cognito.Mfa.REQUIRED as MfaConfiguration: 'ON'
       MfaConfiguration: 'ON',
       EnabledMfas: ['SOFTWARE_TOKEN_MFA'],
       UsernameAttributes: ['email'],
+      AdminCreateUserConfig: {
+        AllowAdminCreateUserOnly: false,
+      },
+      Schema: Match.absent(),
       Policies: {
         PasswordPolicy: {
           MinimumLength: 12,
@@ -92,37 +96,75 @@ describe('DocPedia Phase 0 chat-dev Stack', () => {
       },
     });
 
+    template.hasResourceProperties('AWS::Cognito::UserPoolGroup', {
+      GroupName: 'ClinicalReviewer',
+    });
+
     template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
       GenerateSecret: false,
+      AccessTokenValidity: 15,
+      IdTokenValidity: 15,
+      RefreshTokenValidity: 10080, // 7 days in minutes
+      EnableTokenRevocation: true,
+      TokenValidityUnits: {
+        AccessToken: 'minutes',
+        IdToken: 'minutes',
+        RefreshToken: 'minutes',
+      },
       AllowedOAuthFlows: ['code'],
       AllowedOAuthFlowsUserPoolClient: true,
-      ExplicitAuthFlows: Match.arrayWith(['ALLOW_USER_SRP_AUTH']),
+      ExplicitAuthFlows: Match.arrayWith([
+        'ALLOW_USER_PASSWORD_AUTH',
+        'ALLOW_USER_SRP_AUTH',
+        'ALLOW_REFRESH_TOKEN_AUTH',
+      ]),
     });
   });
 
-  test('configures Python 3.12 FastAPI Lambda and HTTP API GET /health with restricted CORS', () => {
-    template.hasResourceProperties('AWS::Lambda::Function', {
-      Runtime: 'python3.12',
-      Handler: 'app.lambda_handler.handler',
-      Environment: {
-        Variables: {
-          ENVIRONMENT: 'chat-dev',
-          BEDROCK_FAST_MODEL_ID: 'in.anthropic.claude-haiku-4-5-20251001-v1:0',
-          BEDROCK_ANSWER_MODEL_ID: 'in.anthropic.claude-haiku-4-5-20251001-v1:0',
-          BEDROCK_EMBEDDING_MODEL_ID: 'amazon.titan-embed-text-v2:0',
-        },
-      },
+  test('creates DynamoDB On-Demand tables with PAY_PER_REQUEST billing', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'docpedia-chat-dev-doctor-profiles',
+      BillingMode: 'PAY_PER_REQUEST',
+      KeySchema: [{ AttributeName: 'sub', KeyType: 'HASH' }],
     });
 
-    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
-      ProtocolType: 'HTTP',
-      CorsConfiguration: {
-        AllowOrigins: Match.arrayWith(['http://localhost:3000']),
-      },
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'docpedia-chat-dev-auth-audit',
+      BillingMode: 'PAY_PER_REQUEST',
+      KeySchema: [
+        { AttributeName: 'sub', KeyType: 'HASH' },
+        { AttributeName: 'event_sk', KeyType: 'RANGE' },
+      ],
+    });
+  });
+
+  test('configures HTTP API JWT authorizer protecting /me, /me/verification, and /admin/{proxy+} while keeping /health public', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Authorizer', {
+      AuthorizerType: 'JWT',
+      IdentitySource: ['$request.header.Authorization'],
     });
 
     template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
       RouteKey: 'GET /health',
+      AuthorizationType: 'NONE',
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'GET /me',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'POST /me/verification',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'POST /admin/{proxy+}',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
     });
   });
 

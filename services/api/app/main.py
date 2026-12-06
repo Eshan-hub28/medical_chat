@@ -1,12 +1,26 @@
-"""FastAPI entrypoint and health check endpoint for DocPedia API."""
+"""FastAPI entrypoint, health check, and doctor authentication/verification routes."""
 
 from typing import Annotated
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from app.auth import (
+    get_current_doctor,
+    get_repository,
+    require_clinical_reviewer,
+    require_verified_doctor,
+)
 from app.config import Settings, get_settings
+from app.models import (
+    DoctorIdentity,
+    DoctorProfile,
+    MeResponse,
+    VerificationDecisionRequest,
+    VerificationSubmissionRequest,
+)
+from app.repository import DoctorAuthRepository, build_repository
 
 
 class BedrockModelsConfig(BaseModel):
@@ -30,7 +44,20 @@ class HealthResponse(BaseModel):
     disclaimer: str
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+class ClinicalAccessStatusResponse(BaseModel):
+    """Response payload for verified-only clinical workspace gate check."""
+
+    access: str = "granted"
+    sub: str
+    verification_status: str
+    specialty: str | None = None
+    annual_reverify_due: str | None = None
+
+
+def create_app(
+    settings: Settings | None = None,
+    repository: DoctorAuthRepository | None = None,
+) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
 
@@ -47,6 +74,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Disable FastAPI native OTel ASGI wrapper until explicit OTel SDK setup is added
         telemetry={"tracing": False, "metrics": False, "logs": False},
     )
+
+    application.state.auth_repository = repository or build_repository(resolved_settings)
 
     application.add_middleware(
         CORSMiddleware,
@@ -81,6 +110,101 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ),
             advisory_only=True,
             disclaimer=cfg.clinical_disclaimer,
+        )
+
+    @application.get(
+        "/me",
+        response_model=MeResponse,
+        tags=["auth"],
+        summary="Return authenticated doctor claims and NMC/SMC verification profile",
+    )
+    def get_me(
+        doctor: Annotated[DoctorIdentity, Depends(get_current_doctor)],
+        repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+    ) -> MeResponse:
+        profile = repo.get_profile(doctor.sub)
+        if profile is None:
+            profile = DoctorProfile(
+                sub=doctor.sub,
+                email=doctor.email,
+                full_name=doctor.full_name or "",
+                verification_status="UNVERIFIED",
+            )
+        return MeResponse(
+            sub=doctor.sub,
+            email=doctor.email,
+            groups=doctor.groups,
+            profile=profile,
+        )
+
+    @application.post(
+        "/me/verification",
+        response_model=DoctorProfile,
+        status_code=status.HTTP_200_OK,
+        tags=["auth"],
+        summary="Submit NMC or State Medical Council credentials for clinical review",
+    )
+    def submit_verification(
+        payload: VerificationSubmissionRequest,
+        doctor: Annotated[DoctorIdentity, Depends(get_current_doctor)],
+        repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+    ) -> DoctorProfile:
+        return repo.submit_verification(
+            sub=doctor.sub,
+            email=doctor.email,
+            full_name=payload.full_name,
+            nmc_registration_no=payload.nmc_registration_no,
+            state_medical_council=payload.state_medical_council,
+            specialty=payload.specialty,
+        )
+
+    @application.post(
+        "/admin/doctors/{target_sub}/decision",
+        response_model=DoctorProfile,
+        tags=["admin"],
+        summary="Approve or reject a doctor credential request (ClinicalReviewer only)",
+    )
+    def decide_doctor_verification(
+        target_sub: str,
+        payload: VerificationDecisionRequest,
+        reviewer: Annotated[DoctorIdentity, Depends(require_clinical_reviewer)],
+        repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+    ) -> DoctorProfile:
+        if payload.decision == "REJECTED" and (
+            payload.reason is None or not payload.reason.strip()
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Rejection reason is required when rejecting verification",
+            )
+        updated = repo.apply_decision(
+            target_sub=target_sub,
+            reviewer_sub=reviewer.sub,
+            decision=payload.decision,
+            reason=payload.reason.strip() if payload.reason else None,
+        )
+        if updated is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Doctor verification submission not found",
+            )
+        return updated
+
+    @application.get(
+        "/clinical/status",
+        response_model=ClinicalAccessStatusResponse,
+        tags=["clinical"],
+        summary="Verify doctor credential gate status (SR-11: verified doctors only)",
+    )
+    def clinical_access_status(
+        verified_profile: Annotated[DoctorProfile, Depends(require_verified_doctor)],
+    ) -> ClinicalAccessStatusResponse:
+        return ClinicalAccessStatusResponse(
+            access="granted",
+            sub=verified_profile.sub,
+            verification_status=verified_profile.verification_status,
+            specialty=verified_profile.specialty,
+            annual_reverify_due=verified_profile.annual_reverify_due,
         )
 
     return application
