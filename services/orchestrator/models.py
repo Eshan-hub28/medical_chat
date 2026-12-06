@@ -68,7 +68,7 @@ class QueryClassification(BaseModel):
 
 class ChatTurn(BaseModel):
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=4000)
+    content: str = Field(min_length=1, max_length=12000)
 
 
 class OrchestratorRequest(BaseModel):

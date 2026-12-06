@@ -1,3 +1,7 @@
+import {
+  authorizedFetch,
+  type CognitoSessionContext,
+} from "@/lib/cognito-auth";
 import type {
   CalculatorInfo,
   CalculatorOutput,
@@ -41,20 +45,17 @@ export function formatPatientContextPrefix(ctx: PatientContext): string {
   return `[Patient context: ${parts.join("; ")}] `;
 }
 
-function authHeaders(idToken: string): Record<string, string> {
-  return {
-    Authorization: `Bearer ${idToken}`,
-    "Content-Type": "application/json",
-  };
+export type ApiAuth = string | CognitoSessionContext;
+
+function jsonContentHeaders(): Record<string, string> {
+  return { "Content-Type": "application/json" };
 }
 
 export async function fetchCalculators(
   apiUrl: string,
-  idToken: string
+  auth: ApiAuth
 ): Promise<CalculatorInfo[]> {
-  const res = await fetch(`${apiUrl}/clinical/calculators`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
+  const res = await authorizedFetch(`${apiUrl}/clinical/calculators`, {}, auth);
   if (!res.ok) {
     throw new Error(`Failed to load calculators (${res.status})`);
   }
@@ -63,15 +64,19 @@ export async function fetchCalculators(
 
 export async function executeCalculator(
   apiUrl: string,
-  idToken: string,
+  auth: ApiAuth,
   calculatorId: string,
   payload: Record<string, unknown>
 ): Promise<CalculatorOutput> {
-  const res = await fetch(`${apiUrl}/clinical/calculators/${calculatorId}`, {
-    method: "POST",
-    headers: authHeaders(idToken),
-    body: JSON.stringify(payload),
-  });
+  const res = await authorizedFetch(
+    `${apiUrl}/clinical/calculators/${calculatorId}`,
+    {
+      method: "POST",
+      headers: jsonContentHeaders(),
+      body: JSON.stringify(payload),
+    },
+    auth
+  );
   if (!res.ok) {
     const errBody = await res.json().catch(() => null);
     const detail =
@@ -85,13 +90,11 @@ export async function executeCalculator(
 
 export async function fetchDoctorQueue(
   apiUrl: string,
-  idToken: string,
+  auth: ApiAuth,
   statusFilter?: "PENDING" | "VERIFIED" | "REJECTED" | "UNVERIFIED"
 ): Promise<ReviewerDoctorProfile[]> {
   const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
-  const res = await fetch(`${apiUrl}/admin/doctors${qs}`, {
-    headers: { Authorization: `Bearer ${idToken}` },
-  });
+  const res = await authorizedFetch(`${apiUrl}/admin/doctors${qs}`, {}, auth);
   if (!res.ok) {
     throw new Error(`Failed to load doctor queue (${res.status})`);
   }
@@ -100,21 +103,22 @@ export async function fetchDoctorQueue(
 
 export async function submitDoctorDecision(
   apiUrl: string,
-  idToken: string,
+  auth: ApiAuth,
   targetSub: string,
   decision: "VERIFIED" | "REJECTED",
   reason?: string
 ): Promise<ReviewerDoctorProfile> {
-  const res = await fetch(
+  const res = await authorizedFetch(
     `${apiUrl}/admin/doctors/${encodeURIComponent(targetSub)}/decision`,
     {
       method: "POST",
-      headers: authHeaders(idToken),
+      headers: jsonContentHeaders(),
       body: JSON.stringify({
         decision,
         reason: reason?.trim() || undefined,
       }),
-    }
+    },
+    auth
   );
   if (!res.ok) {
     const errBody = await res.json().catch(() => null);
@@ -181,30 +185,51 @@ function applyJsonResponse(res: OrchestratorResponse, cb: StreamCallbacks): void
   });
 }
 
+export function sanitizeSessionHistory(
+  history: Array<{ role: "user" | "assistant"; content: string }>,
+  maxTurns = 10,
+  maxCharsPerTurn = 3900
+): Array<{ role: "user" | "assistant"; content: string }> {
+  return history
+    .map((turn) => ({
+      role: turn.role,
+      content: turn.content.trim().slice(0, maxCharsPerTurn),
+    }))
+    .filter((turn) => turn.content.length > 0)
+    .slice(-maxTurns);
+}
+
 export async function streamClinicalChat(params: {
   apiUrl: string;
-  idToken: string;
+  auth: ApiAuth;
   query: string;
   specialty: ClinicalSpecialty;
   sessionHistory: Array<{ role: "user" | "assistant"; content: string }>;
   patientContext: PatientContext;
   callbacks: StreamCallbacks;
 }): Promise<void> {
-  const contextualQuery = `${formatPatientContextPrefix(params.patientContext)}${params.query}`;
+  const contextualQuery = `${formatPatientContextPrefix(params.patientContext)}${params.query.trim()}`
+    .trim()
+    .slice(0, 4000);
+  const sanitizedHistory = sanitizeSessionHistory(params.sessionHistory);
   const requestBody = (stream: boolean) =>
     JSON.stringify({
       query: contextualQuery,
       specialty: params.specialty,
-      session_history: params.sessionHistory.slice(-10),
+      session_history: sanitizedHistory,
       stream,
     });
 
   const runJsonFallback = async () => {
-    const fallbackRes = await fetch(`${params.apiUrl}/clinical/chat`, {
-      method: "POST",
-      headers: authHeaders(params.idToken),
-      body: requestBody(false),
-    });
+    const fallbackRes = await authorizedFetch(
+      `${params.apiUrl}/clinical/chat`,
+      {
+        method: "POST",
+        headers: jsonContentHeaders(),
+        body: requestBody(false),
+      },
+      params.auth
+    );
     if (!fallbackRes.ok) {
       throw new Error(`Clinical chat request failed (${fallbackRes.status})`);
     }
@@ -214,11 +239,15 @@ export async function streamClinicalChat(params: {
 
   let res: Response;
   try {
-    res = await fetch(`${params.apiUrl}/clinical/chat`, {
-      method: "POST",
-      headers: authHeaders(params.idToken),
-      body: requestBody(true),
-    });
+    res = await authorizedFetch(
+      `${params.apiUrl}/clinical/chat`,
+      {
+        method: "POST",
+        headers: jsonContentHeaders(),
+        body: requestBody(true),
+      },
+      params.auth
+    );
   } catch {
     await runJsonFallback();
     return;
@@ -226,10 +255,16 @@ export async function streamClinicalChat(params: {
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => null);
-    const detail =
-      errBody && typeof errBody.detail === "string"
-        ? errBody.detail
-        : `Clinical chat failed (${res.status})`;
+    let detail = `Clinical chat failed (${res.status})`;
+    if (errBody && typeof errBody.detail === "string") {
+      detail = errBody.detail;
+    } else if (errBody && Array.isArray(errBody.detail)) {
+      detail = errBody.detail
+        .map((item: { msg?: string; loc?: unknown[] }) =>
+          `${Array.isArray(item.loc) ? item.loc.join(".") : "field"}: ${item.msg ?? "invalid"}`
+        )
+        .join("; ");
+    }
     throw new Error(detail);
   }
 

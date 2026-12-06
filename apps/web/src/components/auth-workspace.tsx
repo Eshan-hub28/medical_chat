@@ -34,8 +34,10 @@ import {
 import {
   type AuthTokens,
   type CognitoAuthConfig,
+  type CognitoSessionContext,
   IDLE_TIMEOUT_MS,
   IDLE_WARNING_MS,
+  authorizedFetch,
   completeNewPasswordChallenge,
   completeTotpMfaChallenge,
   completeTotpMfaSetup,
@@ -203,18 +205,42 @@ export function AuthWorkspace({
     [runtimeConfig?.awsRegion, runtimeConfig?.cognitoClientId]
   );
 
+  const handleTokensRefreshed = useCallback((nextTokens: AuthTokens) => {
+    saveStoredSession(nextTokens);
+    setTokens(nextTokens);
+  }, []);
+
+  const sessionContext: CognitoSessionContext = useMemo(
+    () => ({
+      cognitoConfig,
+      tokens,
+      onTokensRefreshed: handleTokensRefreshed,
+    }),
+    [cognitoConfig, tokens, handleTokensRefreshed]
+  );
+
   const fetchMeProfile = useCallback(
-    async (apiUrl: string, idToken: string) => {
+    async (
+      apiUrl: string,
+      sessionTokens: AuthTokens,
+      cognitoOverride?: CognitoAuthConfig | null
+    ) => {
       setProfileLoading(true);
       try {
-        const res = await fetch(`${apiUrl}/me`, {
-          method: "GET",
-          headers: {
-            Accept: "application/json",
-            Authorization: `Bearer ${idToken}`,
+        const res = await authorizedFetch(
+          `${apiUrl}/me`,
+          {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            cache: "no-store",
           },
-          cache: "no-store",
-        });
+          {
+            cognitoConfig:
+              cognitoOverride !== undefined ? cognitoOverride : cognitoConfig,
+            tokens: sessionTokens,
+            onTokensRefreshed: handleTokensRefreshed,
+          }
+        );
 
         if (res.status === 401) {
           saveStoredSession(null);
@@ -242,7 +268,7 @@ export function AuthWorkspace({
         setProfileLoading(false);
       }
     },
-    [initForDoctor]
+    [cognitoConfig, handleTokensRefreshed, initForDoctor]
   );
 
   // Initialize runtime config and stored session
@@ -257,7 +283,10 @@ export function AuthWorkspace({
       const existing = loadStoredSession();
       if (existing) {
         setTokens(existing);
-        await fetchMeProfile(cfg.apiUrl, existing.idToken);
+        const initCognito = cfg.cognitoClientId
+          ? { region: cfg.awsRegion, clientId: cfg.cognitoClientId }
+          : null;
+        await fetchMeProfile(cfg.apiUrl, existing, initCognito);
       }
     })();
     return () => {
@@ -322,7 +351,7 @@ export function AuthWorkspace({
     setAuthError(null);
     setAuthNotice(null);
     if (runtimeConfig) {
-      await fetchMeProfile(runtimeConfig.apiUrl, nextTokens.idToken);
+      await fetchMeProfile(runtimeConfig.apiUrl, nextTokens);
     }
   };
 
@@ -560,20 +589,23 @@ export function AuthWorkspace({
 
     setVerifyBusy(true);
     try {
-      const res = await fetch(`${runtimeConfig.apiUrl}/me/verification`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          Authorization: `Bearer ${tokens.idToken}`,
+      const res = await authorizedFetch(
+        `${runtimeConfig.apiUrl}/me/verification`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({
+            full_name: regFullName.trim(),
+            nmc_registration_no: nmcRegNo.trim(),
+            state_medical_council: stateCouncil,
+            specialty,
+          }),
         },
-        body: JSON.stringify({
-          full_name: regFullName.trim(),
-          nmc_registration_no: nmcRegNo.trim(),
-          state_medical_council: stateCouncil,
-          specialty,
-        }),
-      });
+        sessionContext
+      );
 
       if (!res.ok) {
         const errBody = (await res.json().catch(() => null)) as {
@@ -1103,7 +1135,7 @@ export function AuthWorkspace({
           {activeModule === "chat" && runtimeConfig ? (
             <ClinicalChat
               apiUrl={runtimeConfig.apiUrl}
-              idToken={tokens.idToken}
+              auth={sessionContext}
               drugSafetyMode={drugSafetyMode}
             />
           ) : null}
@@ -1111,16 +1143,16 @@ export function AuthWorkspace({
           {activeModule === "calculators" && runtimeConfig ? (
             <CalculatorsPanel
               apiUrl={runtimeConfig.apiUrl}
-              idToken={tokens.idToken}
+              auth={sessionContext}
             />
           ) : null}
 
           {activeModule === "reviewer" && isClinicalReviewer && runtimeConfig ? (
             <ReviewerQueue
               apiUrl={runtimeConfig.apiUrl}
-              idToken={tokens.idToken}
+              auth={sessionContext}
               onDecisionApplied={() =>
-                fetchMeProfile(runtimeConfig.apiUrl, tokens.idToken)
+                fetchMeProfile(runtimeConfig.apiUrl, tokens)
               }
             />
           ) : null}
@@ -1137,9 +1169,9 @@ export function AuthWorkspace({
       me?.profile.verification_status !== "VERIFIED" ? (
         <ReviewerQueue
           apiUrl={runtimeConfig.apiUrl}
-          idToken={tokens.idToken}
+          auth={sessionContext}
           onDecisionApplied={() =>
-            fetchMeProfile(runtimeConfig.apiUrl, tokens.idToken)
+            fetchMeProfile(runtimeConfig.apiUrl, tokens)
           }
         />
       ) : null}

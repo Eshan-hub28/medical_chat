@@ -26,17 +26,19 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { streamClinicalChat } from "@/lib/clinical-api";
+import { type ApiAuth, streamClinicalChat } from "@/lib/clinical-api";
 import { useClinicalStore } from "@/lib/clinical-store";
 import type {
   ChatMessage,
+  CitationMetadata,
   FeedbackReason,
+  HonestyFlag,
   HonestyFlagType,
 } from "@/lib/clinical-types";
 
 interface ClinicalChatProps {
   apiUrl: string;
-  idToken: string;
+  auth: ApiAuth;
   drugSafetyMode?: boolean;
 }
 
@@ -46,10 +48,44 @@ const QUICK_PROMPTS = [
   "Acute upper GI bleeding initial stabilization and risk stratification",
 ];
 
-function linkifyCitations(text: string): string {
+function resolveCitationTarget(
+  rawId: string,
+  citations?: CitationMetadata[]
+): CitationMetadata | undefined {
+  if (!citations || citations.length === 0) return undefined;
+  return citations.find(
+    (c) =>
+      c.chunk_id === rawId ||
+      (rawId.startsWith("chunk_") && c.chunk_id === rawId.slice(6))
+  );
+}
+
+function linkifyCitations(text: string, citations?: CitationMetadata[]): string {
+  const knownIds = new Set((citations ?? []).map((c) => c.chunk_id));
   return text.replace(
-    /\[([A-Za-z0-9_.:-]{2,64})\](?!\()/g,
-    (_full, cid: string) => `[${cid}](#cite-${encodeURIComponent(cid)})`
+    /\[([A-Za-z0-9_.:-]+(?:\s*[,;]\s*[A-Za-z0-9_.:-]+)*)\](?!\()/g,
+    (full, inner: string) => {
+      const parts = inner
+        .split(/\s*[,;]\s*/)
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const links: string[] = [];
+      for (const rawId of parts) {
+        const normalized =
+          rawId.startsWith("chunk_") && knownIds.has(rawId.slice(6))
+            ? rawId.slice(6)
+            : rawId;
+        const isValid =
+          knownIds.size > 0
+            ? knownIds.has(normalized)
+            : /^[A-Za-z0-9_.:-]{2,64}$/.test(normalized);
+        if (!isValid) {
+          return full;
+        }
+        links.push(`[${normalized}](#cite-${encodeURIComponent(normalized)})`);
+      }
+      return links.join(" ");
+    }
   );
 }
 
@@ -64,9 +100,41 @@ function honestyBadgeLabel(flagType: HonestyFlagType): string {
   }
 }
 
+interface GroupedHonestyFlag {
+  flagType: HonestyFlagType;
+  count: number;
+  items: HonestyFlag[];
+}
+
+function groupHonestyFlags(flags: HonestyFlag[]): {
+  groups: GroupedHonestyFlag[];
+  dedupedItems: HonestyFlag[];
+} {
+  const byType = new Map<HonestyFlagType, HonestyFlag[]>();
+  const seenKey = new Set<string>();
+  const dedupedItems: HonestyFlag[] = [];
+
+  for (const flag of flags) {
+    const key = `${flag.flag_type}::${(flag.sentence || flag.reason).trim()}`;
+    if (!seenKey.has(key)) {
+      seenKey.add(key);
+      dedupedItems.push(flag);
+      const list = byType.get(flag.flag_type) ?? [];
+      list.push(flag);
+      byType.set(flag.flag_type, list);
+    }
+  }
+
+  const groups: GroupedHonestyFlag[] = [];
+  for (const [flagType, items] of byType.entries()) {
+    groups.push({ flagType, count: items.length, items });
+  }
+  return { groups, dedupedItems };
+}
+
 export function ClinicalChat({
   apiUrl,
-  idToken,
+  auth,
   drugSafetyMode = false,
 }: ClinicalChatProps) {
   const [input, setInput] = useState(
@@ -104,10 +172,17 @@ export function ClinicalChat({
 
     const priorHistory =
       historyOverride ??
-      (activeConversation?.messages ?? []).map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+      (activeConversation?.messages ?? [])
+        .filter(
+          (m) =>
+            !m.isStreaming &&
+            m.content.trim().length > 0 &&
+            !m.content.startsWith("Error: ")
+        )
+        .map((m) => ({
+          role: m.role,
+          content: m.content.trim(),
+        }));
 
     const userMsg: ChatMessage = {
       id: `msg_u_${Date.now()}`,
@@ -132,7 +207,7 @@ export function ClinicalChat({
     try {
       await streamClinicalChat({
         apiUrl,
-        idToken,
+        auth,
         query: trimmed,
         specialty,
         sessionHistory: priorHistory,
@@ -208,7 +283,13 @@ export function ClinicalChat({
     if (prevUser?.role !== "user") return;
     const prior = msgs
       .slice(0, idx - 1)
-      .map((m) => ({ role: m.role, content: m.content }));
+      .filter(
+        (m) =>
+          !m.isStreaming &&
+          m.content.trim().length > 0 &&
+          !m.content.startsWith("Error: ")
+      )
+      .map((m) => ({ role: m.role, content: m.content.trim() }));
     truncateAfterMessage(activeConversation.id, prevUser.id);
     await sendPrompt(prevUser.content, activeConversation.id, prior);
   };
@@ -317,18 +398,22 @@ export function ClinicalChat({
                         components={{
                           a: ({ href, children }) => {
                             if (href?.startsWith("#cite-")) {
-                              const chunkId = decodeURIComponent(href.slice(6));
-                              const matched = msg.citations?.find(
-                                (c) => c.chunk_id === chunkId
+                              const rawId = decodeURIComponent(href.slice(6));
+                              const matched = resolveCitationTarget(
+                                rawId,
+                                msg.citations
                               );
+                              const targetId = matched?.chunk_id ?? rawId;
                               return (
                                 <button
                                   type="button"
-                                  onClick={() => selectCitation(chunkId, msg.citations)}
-                                  aria-label={`Inspect citation ${chunkId}`}
+                                  onClick={() => selectCitation(targetId, msg.citations)}
+                                  aria-label={`Inspect citation ${targetId}`}
                                   className="mx-0.5 inline-flex items-center rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                                 >
-                                  {matched ? `[${matched.source_org}: ${chunkId}]` : `[${children}]`}
+                                  {matched
+                                    ? `[${matched.source_org}: ${matched.chunk_id}]`
+                                    : `[${children}]`}
                                 </button>
                               );
                             }
@@ -345,7 +430,7 @@ export function ClinicalChat({
                           },
                         }}
                       >
-                        {linkifyCitations(msg.content)}
+                        {linkifyCitations(msg.content, msg.citations)}
                       </Markdown>
                     ) : (
                       <p className="text-xs text-muted-foreground">
@@ -354,27 +439,51 @@ export function ClinicalChat({
                     )}
                   </div>
 
-                  {msg.honestyFlags && msg.honestyFlags.length > 0 ? (
-                    <div
-                      className="flex flex-col gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
-                      aria-label="Clinical honesty flags"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <AlertTriangle className="size-3.5 text-amber-800" aria-hidden="true" />
-                        <span className="font-semibold">Honesty &amp; Grounding Checks:</span>
-                        {msg.honestyFlags.map((flag, i) => (
-                          <Badge key={`${flag.flag_type}-${i}`} variant="warning">
-                            {honestyBadgeLabel(flag.flag_type)}
-                          </Badge>
-                        ))}
+                  {msg.honestyFlags && msg.honestyFlags.length > 0 ? (() => {
+                    const { groups, dedupedItems } = groupHonestyFlags(
+                      msg.honestyFlags
+                    );
+                    return (
+                      <div
+                        className="flex flex-col gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
+                        aria-label="Clinical honesty flags"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <AlertTriangle
+                            className="size-3.5 text-amber-800"
+                            aria-hidden="true"
+                          />
+                          <span className="font-semibold">
+                            Honesty &amp; Grounding Checks ({dedupedItems.length}):
+                          </span>
+                          {groups.map((grp) => (
+                            <Badge key={grp.flagType} variant="warning">
+                              {honestyBadgeLabel(grp.flagType)}
+                              {grp.count > 1 ? ` (${grp.count})` : ""}
+                            </Badge>
+                          ))}
+                        </div>
+                        <details className="text-xs">
+                          <summary className="cursor-pointer font-medium text-amber-900 select-none">
+                            Review flagged statement{dedupedItems.length > 1 ? "s" : ""} (
+                            {dedupedItems.length})
+                          </summary>
+                          <ul className="mt-2 list-disc space-y-1 pl-4">
+                            {dedupedItems.map((flag, i) => (
+                              <li key={`${flag.flag_type}-${i}`}>
+                                <span className="font-medium">
+                                  {honestyBadgeLabel(flag.flag_type)}:
+                                </span>{" "}
+                                {flag.sentence
+                                  ? `"${flag.sentence}" — ${flag.reason}`
+                                  : flag.reason}
+                              </li>
+                            ))}
+                          </ul>
+                        </details>
                       </div>
-                      <ul className="list-disc space-y-1 pl-4">
-                        {msg.honestyFlags.map((flag, i) => (
-                          <li key={`reason-${i}`}>{flag.reason}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : null}
+                    );
+                  })() : null}
 
                   <p className="border-t border-border/70 pt-2 text-[11px] text-muted-foreground">
                     <strong>Advisory Only (SR-6):</strong> Cited clinical reference for verified

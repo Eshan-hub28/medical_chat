@@ -15,18 +15,22 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { fetchDoctorQueue, submitDoctorDecision } from "@/lib/clinical-api";
+import {
+  type ApiAuth,
+  fetchDoctorQueue,
+  submitDoctorDecision,
+} from "@/lib/clinical-api";
 import type { ReviewerDoctorProfile } from "@/lib/clinical-types";
 
 interface ReviewerQueueProps {
   apiUrl: string;
-  idToken: string;
+  auth: ApiAuth;
   onDecisionApplied?: () => Promise<void> | void;
 }
 
 export function ReviewerQueue({
   apiUrl,
-  idToken,
+  auth,
   onDecisionApplied,
 }: ReviewerQueueProps) {
   const [filterStatus, setFilterStatus] = useState<"PENDING" | "ALL">("PENDING");
@@ -43,7 +47,7 @@ export function ReviewerQueue({
     try {
       const items = await fetchDoctorQueue(
         apiUrl,
-        idToken,
+        auth,
         filterStatus === "PENDING" ? "PENDING" : undefined
       );
       setProfiles(items);
@@ -52,7 +56,7 @@ export function ReviewerQueue({
     } finally {
       setLoading(false);
     }
-  }, [apiUrl, filterStatus, idToken]);
+  }, [apiUrl, auth, filterStatus]);
 
   useEffect(() => {
     void loadQueue();
@@ -74,7 +78,7 @@ export function ReviewerQueue({
     try {
       const updated = await submitDoctorDecision(
         apiUrl,
-        idToken,
+        auth,
         targetSub,
         decision,
         note || (decision === "VERIFIED" ? "Verified against NMC/SMC register" : undefined)

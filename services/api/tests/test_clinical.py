@@ -266,3 +266,29 @@ def test_clinical_chat_json_flags_uncited_claim_and_fake_icmr_origin(tmp_path: P
     audits = repo.list_clinical_audit_events(sub)
     assert len(audits) == 1
     assert set(audits[0].honesty_flags) == {"guideline_origin_mismatch", "unsupported_claim"}
+
+
+def test_clinical_chat_accepts_frontend_follow_up_payload_with_patient_context_and_long_history(
+    tmp_path: Path,
+) -> None:
+    client, _, _ = _seed_verified_doctor(tmp_path, verified=True)
+    long_assistant_reply = "A" * 5500  # Simulates full 1500-token prior response (>4000 chars)
+    frontend_payload = {
+        "query": (
+            "[Patient context: Age 58y; Sex female; Weight 64 kg; Pregnant; "
+            "eGFR 38 mL/min/1.73m2; Allergies: Penicillin; Current meds: Metformin 500mg] "
+            "Should metformin be held at eGFR 38?"
+        ),
+        "specialty": "Diabetology & Cardiology",
+        "session_history": [
+            {"role": "user", "content": "Initial metformin renal dosing check"},
+            {"role": "assistant", "content": long_assistant_reply},
+        ],
+        "stream": True,
+    }
+
+    resp = client.post("/clinical/chat", json=frontend_payload)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    events = _parse_sse_events(resp.text)
+    assert events[-1][0] == "done"

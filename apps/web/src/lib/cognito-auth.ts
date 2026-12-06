@@ -45,6 +45,13 @@ export interface CognitoAuthConfig {
 
 export const IDLE_WARNING_MS = 13 * 60 * 1000;
 export const IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+export const TOKEN_REFRESH_THRESHOLD_MS = 2 * 60 * 1000;
+
+export interface CognitoSessionContext {
+  cognitoConfig: CognitoAuthConfig | null;
+  tokens: AuthTokens | null;
+  onTokensRefreshed?: (nextTokens: AuthTokens) => void;
+}
 
 const SESSION_STORAGE_KEY = "docpedia_auth_session_v1";
 
@@ -76,7 +83,7 @@ export function loadStoredSession(): AuthTokens | null {
     if (!parsed.idToken || !parsed.accessToken || !parsed.expiresAtMs) {
       return null;
     }
-    if (Date.now() >= parsed.expiresAtMs) {
+    if (Date.now() >= parsed.expiresAtMs && !parsed.refreshToken) {
       window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
       return null;
     }
@@ -345,4 +352,112 @@ export async function signOutDoctor(
       // Local session is already cleared; ignore network sign-out errors.
     }
   }
+}
+
+let inFlightRefresh: Promise<AuthTokens> | null = null;
+
+export async function refreshDoctorSession(
+  cfg: CognitoAuthConfig,
+  tokens: AuthTokens
+): Promise<AuthTokens> {
+  if (!tokens.refreshToken) {
+    throw new Error("No Cognito refresh token available");
+  }
+  if (inFlightRefresh) {
+    return inFlightRefresh;
+  }
+
+  inFlightRefresh = (async () => {
+    const client = createClient(cfg.region);
+    const res = await client.send(
+      new InitiateAuthCommand({
+        AuthFlow: "REFRESH_TOKEN_AUTH",
+        ClientId: cfg.clientId,
+        AuthParameters: {
+          REFRESH_TOKEN: tokens.refreshToken!,
+        },
+      })
+    );
+    if (!res.AuthenticationResult) {
+      throw new Error("Cognito refresh did not return AuthenticationResult");
+    }
+    const nextTokens = toAuthTokens({
+      ...res.AuthenticationResult,
+      RefreshToken: res.AuthenticationResult.RefreshToken ?? tokens.refreshToken,
+    });
+    saveStoredSession(nextTokens);
+    return nextTokens;
+  })();
+
+  try {
+    return await inFlightRefresh;
+  } finally {
+    inFlightRefresh = null;
+  }
+}
+
+export async function ensureFreshTokens(
+  ctx: CognitoSessionContext,
+  forceRefresh = false
+): Promise<AuthTokens | null> {
+  if (!ctx.tokens) {
+    return null;
+  }
+  const msRemaining = ctx.tokens.expiresAtMs - Date.now();
+  const shouldRefresh = forceRefresh || msRemaining <= TOKEN_REFRESH_THRESHOLD_MS;
+
+  if (shouldRefresh && ctx.cognitoConfig && ctx.tokens.refreshToken) {
+    const refreshed = await refreshDoctorSession(ctx.cognitoConfig, ctx.tokens);
+    ctx.onTokensRefreshed?.(refreshed);
+    return refreshed;
+  }
+  return ctx.tokens;
+}
+
+export async function authorizedFetch(
+  url: string,
+  init: RequestInit,
+  auth: string | CognitoSessionContext
+): Promise<Response> {
+  const buildHeaders = (idToken: string): Headers => {
+    const headers = new Headers(init.headers);
+    if (typeof init.body === "string" && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
+    headers.set("Authorization", `Bearer ${idToken}`);
+    return headers;
+  };
+
+  if (typeof auth === "string") {
+    return fetch(url, { ...init, headers: buildHeaders(auth) });
+  }
+
+  const activeTokens = await ensureFreshTokens(auth);
+  if (!activeTokens) {
+    throw new Error("No authenticated session available");
+  }
+
+  const res = await fetch(url, {
+    ...init,
+    headers: buildHeaders(activeTokens.idToken),
+  });
+
+  if (res.status === 401 && auth.cognitoConfig && activeTokens.refreshToken) {
+    try {
+      const refreshed = await ensureFreshTokens(
+        { ...auth, tokens: activeTokens },
+        true
+      );
+      if (refreshed) {
+        return fetch(url, {
+          ...init,
+          headers: buildHeaders(refreshed.idToken),
+        });
+      }
+    } catch {
+      return res;
+    }
+  }
+
+  return res;
 }

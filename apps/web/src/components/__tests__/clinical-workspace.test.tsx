@@ -1,3 +1,4 @@
+import { CognitoIdentityProviderClient } from "@aws-sdk/client-cognito-identity-provider";
 import {
   cleanup,
   fireEvent,
@@ -8,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthWorkspace } from "@/components/auth-workspace";
+import { streamClinicalChat } from "@/lib/clinical-api";
 import * as cognitoAuth from "@/lib/cognito-auth";
 import { useClinicalStore } from "@/lib/clinical-store";
 
@@ -297,7 +299,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     expect(
       screen.getByText(/obtain immediate 12-lead ecg/i)
     ).toBeInTheDocument();
-    expect(screen.getByText(/unsupported claim flag/i)).toBeInTheDocument();
+    expect(screen.getByText(/^Unsupported Claim Flag$/)).toBeInTheDocument();
     expect(screen.getByText(/advisory only \(sr-6\)/i)).toBeInTheDocument();
     expect(String(capturedChatBodies[0]?.query)).toContain(
       "[Patient context: Age 62y; Pregnant; eGFR 42 mL/min/1.73m2]"
@@ -438,5 +440,236 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     expect(calcPayload).toEqual({ weight_kg: 70, height_cm: 175 });
     expect(screen.getByText(/bmi = 70 \/ \(1\.7500\)\^2 = 22\.86/i)).toBeInTheDocument();
     expect(screen.getByText(/pending clinician sign-off/i)).toBeInTheDocument();
+  });
+
+  it("groups repeated honesty flags cleanly, handles real chunk_id pills, and retries 401 via silent Cognito refresh", async () => {
+    const expiredSession: cognitoAuth.AuthTokens = {
+      idToken: "expired-id-token",
+      accessToken: "expired-access-token",
+      refreshToken: "valid-refresh-token",
+      expiresAtMs: Date.now() + 900_000,
+    };
+    cognitoAuth.saveStoredSession(expiredSession);
+
+    const sendSpy = vi
+      .spyOn(CognitoIdentityProviderClient.prototype, "send")
+      .mockImplementation(async (command: unknown) => {
+        const cmd = command as { input?: { AuthFlow?: string; AuthParameters?: { REFRESH_TOKEN?: string } } };
+        expect(cmd.input?.AuthFlow).toBe("REFRESH_TOKEN_AUTH");
+        expect(cmd.input?.AuthParameters?.REFRESH_TOKEN).toBe("valid-refresh-token");
+        return {
+          AuthenticationResult: {
+            IdToken: "refreshed-id-token",
+            AccessToken: "refreshed-access-token",
+            ExpiresIn: 900,
+          },
+        };
+      });
+
+    let chatAttempt = 0;
+    const realId = "openfda-metformin--c0006-414a1f15";
+    const citations = [
+      {
+        chunk_id: realId,
+        source_org: "openFDA",
+        title: "Metformin Hydrochloride Label",
+        parent_section: "Contraindications",
+        year: 2025,
+        evidence_tier: 1,
+        license: "Public Domain",
+        needs_freshness_review: false,
+        source_url: "https://api.fda.gov/metformin",
+        text: "Metformin is contraindicated in patients with eGFR below 30 mL/min/1.73 m2.",
+      },
+    ];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        const authHeader = new Headers(init?.headers).get("Authorization");
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "https://api-dev.docpedia.example",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "chat-dev",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-refresh-1",
+              email: "dr.refresh@hospital.in",
+              groups: [],
+              profile: {
+                sub: "doc-refresh-1",
+                email: "dr.refresh@hospital.in",
+                full_name: "Dr. Refresh Test",
+                nmc_registration_no: "KMC/2020/7777",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/chat")) {
+          chatAttempt += 1;
+          if (chatAttempt === 1 && authHeader === "Bearer expired-id-token") {
+            return Promise.resolve({ ok: false, status: 401, json: async () => ({ detail: "Expired" }) });
+          }
+          expect(authHeader).toBe("Bearer refreshed-id-token");
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => ({
+              answer: `Metformin is contraindicated below eGFR 30 [${realId}]. Check baseline B12. Monitor renal panel.`,
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations,
+              honesty_flags: [
+                {
+                  flag_type: "unsupported_claim",
+                  sentence_index: 1,
+                  sentence: "Check baseline B12.",
+                  reason: "Missing citation.",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+                {
+                  flag_type: "unsupported_claim",
+                  sentence_index: 2,
+                  sentence: "Monitor renal panel.",
+                  reason: "Missing citation.",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+              ],
+              index_version: "pgvector-v1",
+              latency_ms: 85,
+              fallback_used: false,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Metformin eGFR contraindications" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: `Inspect citation ${realId}` })
+      ).toBeInTheDocument();
+    });
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(chatAttempt).toBe(2);
+    // Grouped into one summary badge with count (2) and collapsible details
+    expect(screen.getByText("Unsupported Claim Flag (2)")).toBeInTheDocument();
+    expect(screen.getByText(/review flagged statements \(2\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: `Inspect citation ${realId}` }));
+    expect(screen.getByTestId(`evidence-card-${realId}`)).toHaveAttribute(
+      "aria-current",
+      "true"
+    );
+  });
+
+  it("serializes valid Content-Type, PatientContext prefix, and sanitized non-empty bounded session_history through authorizedFetch", async () => {
+    let capturedHeaders: Headers | null = null;
+    let capturedBody: Record<string, unknown> | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+        capturedHeaders = new Headers(init?.headers);
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            answer: "Metformin review complete.",
+            red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+            citations: [],
+            honesty_flags: [],
+            index_version: "pgvector-v1",
+            latency_ms: 42,
+            fallback_used: false,
+          }),
+        });
+      })
+    );
+
+    await streamClinicalChat({
+      apiUrl: "http://127.0.0.1:8000",
+      auth: {
+        cognitoConfig: { region: "ap-south-1", clientId: "client-123" },
+        tokens: TEST_SESSION,
+      },
+      query: "Follow-up dosing question",
+      specialty: "Diabetology & Cardiology",
+      sessionHistory: [
+        { role: "user", content: "First question" },
+        { role: "assistant", content: "" },
+        { role: "assistant", content: "   " },
+        { role: "assistant", content: "B".repeat(5200) },
+      ],
+      patientContext: {
+        age: "58",
+        sex: "female",
+        weight_kg: "64",
+        pregnancy: true,
+        allergies: "Penicillin",
+        egfr: "38",
+        current_meds: "Metformin 500mg",
+      },
+      callbacks: {},
+    });
+
+    expect(capturedHeaders).not.toBeNull();
+    expect((capturedHeaders as unknown as Headers).get("Content-Type")).toBe(
+      "application/json"
+    );
+    expect((capturedHeaders as unknown as Headers).get("Authorization")).toBe(
+      `Bearer ${TEST_SESSION.idToken}`
+    );
+
+    const parsed = capturedBody as unknown as {
+      query: string;
+      specialty: string;
+      session_history: Array<{ role: string; content: string }>;
+      stream: boolean;
+    };
+    expect(parsed.query).toBe(
+      "[Patient context: Age 58y; Sex female; Weight 64 kg; Pregnant; eGFR 38 mL/min/1.73m2; Allergies: Penicillin; Current meds: Metformin 500mg] Follow-up dosing question"
+    );
+    expect(parsed.specialty).toBe("Diabetology & Cardiology");
+    expect(parsed.stream).toBe(true);
+    expect(parsed.session_history).toHaveLength(2);
+    expect(parsed.session_history[0]).toEqual({
+      role: "user",
+      content: "First question",
+    });
+    expect(parsed.session_history[1].role).toBe("assistant");
+    expect(parsed.session_history[1].content.length).toBe(3900);
   });
 });

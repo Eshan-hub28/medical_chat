@@ -7,7 +7,7 @@ from typing import Any
 from orchestrator.guardrails import check_input_guardrail, check_red_flags
 from orchestrator.honesty_flags import check_honesty_flags
 from orchestrator.models import CitationMetadata, OrchestratorRequest
-from orchestrator.pipeline import ClinicalOrchestrator
+from orchestrator.pipeline import _GROUNDED_SYSTEM_PROMPT, ClinicalOrchestrator
 from orchestrator.retriever import HybridRetriever, diversify_and_order_citations
 
 
@@ -143,7 +143,11 @@ def test_retriever_drops_expired_diversifies_and_tier_orders() -> None:
 
 
 class _FakeBedrockClient:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
     def converse(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
         # Classification vs grounded answer
         if "system" not in kwargs:
             return {
@@ -175,6 +179,7 @@ class _FakeBedrockClient:
         }
 
     def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
         return {
             "stream": [
                 {"contentBlockDelta": {"delta": {"text": "Bottom line: "}}},
@@ -230,3 +235,52 @@ def test_orchestrator_diagnosis_cds_flag_and_db_unavailable_fallback() -> None:
     assert res.classification.diagnosis_cds_blocked is True
     assert "Insufficient evidence in retrieved sources" in res.answer
     assert res.index_version == "unavailable"
+
+
+def test_grounded_prompt_avoids_chunk_prefix_uses_1500_max_tokens_and_clean_multibullet() -> None:
+    # 1. Prompt avoids confusing [chunk_...] placeholder and explicitly warns against chunk_ prefix
+    assert "[chunk_abc123]" not in _GROUNDED_SYSTEM_PROMPT
+    assert "NEVER add a 'chunk_' prefix" in _GROUNDED_SYSTEM_PROMPT
+
+    # 2. Both converse & converse_stream use maxTokens >= 1500 and pass exact cite_as IDs
+    fake_bedrock = _FakeBedrockClient()
+    real_id = "openfda-metformin--c0006-414a1f15"
+    retriever = HybridRetriever(
+        candidate_fetcher=lambda _q, _limit: (
+            [_chunk(real_id, source_org="openFDA", region="USA")],
+            "idx-test-2",
+        )
+    )
+    orch = ClinicalOrchestrator(
+        retriever=retriever,
+        bedrock_client=fake_bedrock,
+        enable_diagnosis_cds=False,
+    )
+    list(orch.stream_chat(OrchestratorRequest(query="Metformin eGFR contraindications")))
+    orch.run(OrchestratorRequest(query="Metformin eGFR contraindications"))
+
+    stream_calls = [c for c in fake_bedrock.calls if "system" in c]
+    assert len(stream_calls) == 2
+    for call in stream_calls:
+        assert call["inferenceConfig"]["maxTokens"] >= 1500
+        user_msg = call["messages"][-1]["content"][0]["text"]
+        assert f'id="{real_id}"' in user_msg
+        assert f'cite_as="[{real_id}]"' in user_msg
+        assert f'chunk_id="{real_id}"' not in user_msg
+
+    # 3. Properly cited multi-bullet markdown + section headers produce 0 false-positive flags
+    clean_bullets = (
+        "**Bottom Line**\n"
+        f"Metformin is contraindicated if eGFR < 30 mL/min/1.73m2 [{real_id}].\n\n"
+        "**Boxed Warning**\n"
+        "### Renal Dosing Considerations:\n"
+        f"- Initiation is not recommended with eGFR 30-45 mL/min/1.73m2 [{real_id}].\n"
+        f"- Discontinue 48 hours before iodinated contrast if indicated [{real_id}].\n"
+    )
+    assert check_honesty_flags(clean_bullets, [_chunk(real_id, source_org="openFDA")]) == []
+
+    # 4. Altered 'chunk_' prefix is still rejected by strict exact chunk_id validation
+    bad_prefixed = f"Metformin 500 mg is contraindicated below eGFR 30 [chunk_{real_id}]."
+    flags = check_honesty_flags(bad_prefixed, [_chunk(real_id, source_org="openFDA")])
+    assert len(flags) == 1
+    assert flags[0].flag_type == "unsupported_claim"

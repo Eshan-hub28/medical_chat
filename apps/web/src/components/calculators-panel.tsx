@@ -15,7 +15,11 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { executeCalculator, fetchCalculators } from "@/lib/clinical-api";
+import {
+  type ApiAuth,
+  executeCalculator,
+  fetchCalculators,
+} from "@/lib/clinical-api";
 import type {
   CalculatorInfo,
   CalculatorOutput,
@@ -24,7 +28,7 @@ import type {
 
 interface CalculatorsPanelProps {
   apiUrl: string;
-  idToken: string;
+  auth: ApiAuth;
 }
 
 function resolveFieldType(prop: JsonSchemaProperty): "number" | "boolean" | "enum" | "text" {
@@ -52,7 +56,7 @@ function buildInitialValues(calc: CalculatorInfo): Record<string, string | boole
   return init;
 }
 
-export function CalculatorsPanel({ apiUrl, idToken }: CalculatorsPanelProps) {
+export function CalculatorsPanel({ apiUrl, auth }: CalculatorsPanelProps) {
   const [calculators, setCalculators] = useState<CalculatorInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [formValues, setFormValues] = useState<Record<string, string | boolean>>({});
@@ -64,7 +68,7 @@ export function CalculatorsPanel({ apiUrl, idToken }: CalculatorsPanelProps) {
   useEffect(() => {
     let active = true;
     setLoading(true);
-    fetchCalculators(apiUrl, idToken)
+    fetchCalculators(apiUrl, auth)
       .then((items) => {
         if (!active) return;
         setCalculators(items);
@@ -83,7 +87,7 @@ export function CalculatorsPanel({ apiUrl, idToken }: CalculatorsPanelProps) {
     return () => {
       active = false;
     };
-  }, [apiUrl, idToken]);
+  }, [apiUrl, auth]);
 
   const selectedCalc = useMemo(
     () => calculators.find((c) => c.calculator_id === selectedId) ?? null,
@@ -126,7 +130,7 @@ export function CalculatorsPanel({ apiUrl, idToken }: CalculatorsPanelProps) {
     try {
       const res = await executeCalculator(
         apiUrl,
-        idToken,
+        auth,
         selectedCalc.calculator_id,
         payload
       );

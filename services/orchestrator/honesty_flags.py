@@ -21,7 +21,9 @@ INDIAN_GUIDELINE_ORGS: frozenset[str] = frozenset(
     {"ICMR", "MOHFW", "NHM", "NLEM", "NPPA", "CDSCO"}
 )
 
-_CITATION_MARKER_RE = re.compile(r"\[([A-Za-z0-9_.:-]+)\]")
+_CITATION_MARKER_RE = re.compile(
+    r"\[([A-Za-z0-9_.:-]+(?:\s*[,;]\s*[A-Za-z0-9_.:-]+)*)\]"
+)
 
 _CAVEAT_PHRASES = (
     "insufficient evidence",
@@ -91,7 +93,23 @@ def split_sentences(text: str) -> list[str]:
     return sentences
 
 
+def _is_heading_or_label_only(sentence: str) -> bool:
+    """Skip pure markdown headings or bold section headers (e.g. '**Boxed Warning**')."""
+    stripped = sentence.strip()
+    if not stripped:
+        return True
+    if _DOSE_OR_UNIT_RE.search(stripped) or _LAB_THRESHOLD_RE.search(stripped):
+        return False
+    if _CLINICAL_DIRECTIVE_RE.search(stripped):
+        return False
+    return bool(
+        re.match(r"^(?:#{1,6}\s+.+|\*\*[^*]+\*\*:?|[A-Za-z0-9][^*\n.!?]{0,80}:)$", stripped)
+    )
+
+
 def _is_clinical_sounding(sentence: str) -> bool:
+    if _is_heading_or_label_only(sentence):
+        return False
     return bool(
         _DRUG_SUFFIX_RE.search(sentence)
         or _COMMON_DRUGS_RE.search(sentence)
@@ -106,11 +124,20 @@ def _has_caveat_phrase(sentence: str) -> bool:
     return any(phrase in lowered for phrase in _CAVEAT_PHRASES)
 
 
+def _extract_citation_tokens(sentence: str) -> list[str]:
+    tokens: list[str] = []
+    for group in _CITATION_MARKER_RE.findall(sentence):
+        for part in re.split(r"\s*[,;]\s*", group):
+            cleaned = part.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    return tokens
+
+
 def _extract_valid_citations(sentence: str, chunk_map: dict[str, CitationMetadata]) -> list[str]:
-    found = _CITATION_MARKER_RE.findall(sentence)
     if not chunk_map:
         return []
-    return [cid for cid in found if cid in chunk_map]
+    return [cid for cid in _extract_citation_tokens(sentence) if cid in chunk_map]
 
 
 def check_honesty_flags(
@@ -145,7 +172,7 @@ def check_honesty_flags(
             for idx, sent in enumerate(sentences):
                 sent_lower = sent.lower()
                 if (
-                    any(cid in group_ids for cid in _CITATION_MARKER_RE.findall(sent))
+                    any(cid in group_ids for cid in _extract_citation_tokens(sent))
                     or any(r.lower() in sent_lower for r in regions)
                     or any(s.lower() in sent_lower for s in sources)
                     or topic_key.replace("_", " ") in sent_lower
