@@ -1,13 +1,13 @@
+"use client";
+
 import {
-  BookOpen,
   Calculator,
   CheckCircle2,
-  CheckSquare,
   Clock,
-  FileCheck2,
   Languages,
   Lock,
   LogOut,
+  MessageSquarePlus,
   Pill,
   ShieldAlert,
   ShieldCheck,
@@ -15,6 +15,8 @@ import {
   UserCheck,
 } from "lucide-react";
 
+import { EvidenceDrawer } from "@/components/evidence-drawer";
+import { PatientContextBar } from "@/components/patient-context-bar";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -25,6 +27,12 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { useClinicalStore } from "@/lib/clinical-store";
+import {
+  CLINICAL_SPECIALTIES,
+  type ClinicalModule,
+  type ClinicalSpecialty,
+} from "@/lib/clinical-types";
 
 export type VerificationStatus =
   | "UNVERIFIED"
@@ -37,6 +45,10 @@ interface WorkspaceShellProps {
   doctorEmail?: string | null;
   verificationStatus?: VerificationStatus | null;
   isAuthenticated?: boolean;
+  isClinicalReviewer?: boolean;
+  activeModule?: ClinicalModule;
+  drugSafetyMode?: boolean;
+  onSelectModule?: (mod: ClinicalModule, options?: { drugSafety?: boolean }) => void;
   onSignOut?: () => void;
   idleWarningSecondsLeft?: number | null;
   onExtendSession?: () => void;
@@ -83,6 +95,10 @@ export function WorkspaceShell({
   doctorEmail,
   verificationStatus,
   isAuthenticated = false,
+  isClinicalReviewer = false,
+  activeModule = "chat",
+  drugSafetyMode = false,
+  onSelectModule,
   onSignOut,
   idleWarningSecondsLeft = null,
   onExtendSession,
@@ -92,10 +108,22 @@ export function WorkspaceShell({
     ? statusBadgeMeta(verificationStatus)
     : null;
 
-  const clinicalModules = [
-    { label: "Clinical Q&A", icon: Stethoscope },
-    { label: "Drug Safety", icon: Pill },
-    { label: "Calculators", icon: Calculator },
+  const specialty = useClinicalStore((s) => s.specialty);
+  const setSpecialty = useClinicalStore((s) => s.setSpecialty);
+  const conversations = useClinicalStore((s) => s.conversations);
+  const activeConversationId = useClinicalStore((s) => s.activeConversationId);
+  const createConversation = useClinicalStore((s) => s.createConversation);
+  const selectConversation = useClinicalStore((s) => s.selectConversation);
+
+  const clinicalModules: Array<{
+    id: ClinicalModule;
+    label: string;
+    icon: typeof Stethoscope;
+    drugSafety?: boolean;
+  }> = [
+    { id: "chat", label: "Clinical Q&A", icon: Stethoscope, drugSafety: false },
+    { id: "chat", label: "Drug Safety", icon: Pill, drugSafety: true },
+    { id: "calculators", label: "Calculators", icon: Calculator },
   ];
 
   return (
@@ -118,7 +146,7 @@ export function WorkspaceShell({
                 <span className="text-base font-bold tracking-tight text-foreground">
                   DocPedia
                 </span>
-                <Badge variant="secondary">Phase 1 · Auth &amp; Gate</Badge>
+                <Badge variant="secondary">Phase 1 · Clinical Workspace</Badge>
               </div>
               <p className="text-xs text-muted-foreground">
                 Doctor-Only Clinical Decision Support Workspace
@@ -127,6 +155,8 @@ export function WorkspaceShell({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {isAuthenticated && isVerifiedDoctor ? <PatientContextBar /> : null}
+
             <Badge variant="outline">
               <Languages aria-hidden="true" />
               <span>Language: English (MVP)</span>
@@ -207,30 +237,38 @@ export function WorkspaceShell({
             </CardHeader>
             <CardContent>
               <ul className="flex flex-col gap-1.5">
-                <li>
-                  <a
-                    href="#main-content"
-                    aria-current="page"
-                    className="flex items-center gap-2.5 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
-                  >
-                    <ShieldCheck className="size-4" aria-hidden="true" />
-                    <span>Clinical Status &amp; Auth</span>
-                  </a>
-                </li>
                 {clinicalModules.map((mod) => {
                   const Icon = mod.icon;
+                  const isActive =
+                    isVerifiedDoctor &&
+                    activeModule === mod.id &&
+                    (mod.id !== "chat" || Boolean(mod.drugSafety) === drugSafetyMode);
+
                   return (
                     <li key={mod.label}>
                       {isVerifiedDoctor ? (
                         <button
                           type="button"
-                          className="flex w-full items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2 text-left text-sm font-medium text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          onClick={() =>
+                            onSelectModule?.(mod.id, { drugSafety: mod.drugSafety })
+                          }
+                          aria-current={isActive ? "page" : undefined}
+                          className={`flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+                            isActive
+                              ? "border-primary bg-primary text-primary-foreground"
+                              : "border-border bg-card text-foreground hover:bg-accent"
+                          }`}
                         >
                           <span className="flex items-center gap-2.5">
-                            <Icon className="size-4 text-primary" aria-hidden="true" />
+                            <Icon
+                              className={`size-4 ${isActive ? "text-primary-foreground" : "text-primary"}`}
+                              aria-hidden="true"
+                            />
                             <span>{mod.label}</span>
                           </span>
-                          <Badge variant="success">Unlocked</Badge>
+                          <Badge variant={isActive ? "secondary" : "success"}>
+                            {isActive ? "Active" : "Unlocked"}
+                          </Badge>
                         </button>
                       ) : (
                         <button
@@ -252,9 +290,127 @@ export function WorkspaceShell({
                     </li>
                   );
                 })}
+
+                {isAuthenticated && isClinicalReviewer ? (
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => onSelectModule?.("reviewer")}
+                      aria-current={activeModule === "reviewer" ? "page" : undefined}
+                      className={`flex w-full items-center justify-between gap-2 rounded-md border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+                        activeModule === "reviewer"
+                          ? "border-primary bg-primary text-primary-foreground"
+                          : "border-border bg-card text-foreground hover:bg-accent"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <UserCheck className="size-4" aria-hidden="true" />
+                        <span>Reviewer Queue</span>
+                      </span>
+                      <Badge variant="warning">Admin</Badge>
+                    </button>
+                  </li>
+                ) : null}
+
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => onSelectModule?.("status")}
+                    aria-current={
+                      !isVerifiedDoctor || activeModule === "status"
+                        ? "page"
+                        : undefined
+                    }
+                    className={`flex w-full items-center gap-2.5 rounded-md border px-3 py-2 text-left text-sm font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+                      !isVerifiedDoctor || activeModule === "status"
+                        ? "border-primary bg-primary text-primary-foreground"
+                        : "border-border bg-card text-foreground hover:bg-accent"
+                    }`}
+                  >
+                    <ShieldCheck className="size-4" aria-hidden="true" />
+                    <span>Clinical Status &amp; Auth</span>
+                  </button>
+                </li>
               </ul>
             </CardContent>
           </Card>
+
+          {isAuthenticated && isVerifiedDoctor ? (
+            <Card className="p-4">
+              <CardHeader>
+                <div className="flex items-center justify-between gap-2">
+                  <CardTitle className="text-sm">Consultations</CardTitle>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      createConversation();
+                      onSelectModule?.("chat", { drugSafety: false });
+                    }}
+                  >
+                    <MessageSquarePlus className="size-3.5" aria-hidden="true" />
+                    <span>New Chat</span>
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="flex flex-col gap-3">
+                <div className="flex flex-col gap-1">
+                  <label
+                    htmlFor="workspace-specialty-select"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    Clinical Specialty Mode
+                  </label>
+                  <select
+                    id="workspace-specialty-select"
+                    value={specialty}
+                    onChange={(e) =>
+                      setSpecialty(e.target.value as ClinicalSpecialty)
+                    }
+                    className="h-8 w-full rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  >
+                    {CLINICAL_SPECIALTIES.map((spec) => (
+                      <option key={spec} value={spec}>
+                        {spec}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <ul
+                  className="flex max-h-56 flex-col gap-1 overflow-y-auto"
+                  aria-label="Conversation history"
+                >
+                  {conversations.map((conv) => {
+                    const selected = conv.id === activeConversationId;
+                    return (
+                      <li key={conv.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            selectConversation(conv.id);
+                            onSelectModule?.("chat", { drugSafety: false });
+                          }}
+                          aria-current={selected ? "true" : undefined}
+                          className={`flex w-full flex-col rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
+                            selected
+                              ? "border-primary bg-primary/10 font-semibold text-foreground"
+                              : "border-transparent bg-muted/40 text-foreground hover:bg-accent"
+                          }`}
+                        >
+                          <span className="truncate">{conv.title}</span>
+                          <span className="mt-0.5 text-[10px] text-muted-foreground">
+                            {conv.specialty} · {conv.messages.length} msgs
+                          </span>
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </CardContent>
+            </Card>
+          ) : null}
 
           <Card className="p-4">
             <CardHeader>
@@ -285,7 +441,9 @@ export function WorkspaceShell({
         >
           <div className="flex flex-col gap-1">
             <h1 className="text-2xl font-bold tracking-tight text-foreground">
-              Clinical Workspace &amp; Doctor Verification
+              {isVerifiedDoctor
+                ? "DocPedia Clinical Workspace"
+                : "Clinical Workspace & Doctor Verification"}
             </h1>
             <p className="text-sm text-muted-foreground">
               Doctor-only clinical decision support secured with mandatory TOTP MFA,
@@ -300,53 +458,7 @@ export function WorkspaceShell({
           aria-label="Evidence and safety guardrails"
           className="flex flex-col gap-4 lg:col-span-3"
         >
-          <Card className="p-4">
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <BookOpen className="size-4 text-primary" aria-hidden="true" />
-                <CardTitle className="text-sm">
-                  Safety &amp; Grounding Gates
-                </CardTitle>
-              </div>
-              <CardDescription className="text-xs">
-                Mandatory guardrails enforced by architecture
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <ul className="flex flex-col gap-2.5 text-xs text-foreground">
-                <li className="flex items-start gap-2">
-                  <ShieldCheck
-                    className="mt-0.5 size-3.5 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    <strong>SR-11 Scope Guard:</strong> Licensed medical
-                    professionals verified via NMC / State Medical Council only.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <CheckSquare
-                    className="mt-0.5 size-3.5 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    <strong>SR-2 / SR-3:</strong> No source = no clinical claim;
-                    every citation is verifiable.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <FileCheck2
-                    className="mt-0.5 size-3.5 shrink-0 text-primary"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    <strong>FR-36:</strong> Deterministic Python calculators only;
-                    LLMs never perform arithmetic.
-                  </span>
-                </li>
-              </ul>
-            </CardContent>
-          </Card>
+          <EvidenceDrawer />
         </aside>
       </div>
     </div>

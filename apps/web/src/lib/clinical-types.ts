@@ -1,0 +1,166 @@
+export type ClinicalModule =
+  | "chat"
+  | "calculators"
+  | "reviewer"
+  | "status";
+
+export type ClinicalSpecialty =
+  | "General / Internal Medicine"
+  | "Pediatrics"
+  | "Diabetology & Cardiology";
+
+export const CLINICAL_SPECIALTIES: ClinicalSpecialty[] = [
+  "General / Internal Medicine",
+  "Pediatrics",
+  "Diabetology & Cardiology",
+];
+
+export interface CitationMetadata {
+  chunk_id: string;
+  source_id?: string;
+  source_org: string;
+  title: string;
+  year: number | null;
+  evidence_tier: number;
+  source_url: string;
+  parent_section: string;
+  license?: string;
+  needs_freshness_review: boolean;
+  is_expired?: boolean;
+  text: string;
+  topic_key?: string | null;
+  direction?: string | null;
+  region?: string | null;
+  score?: number;
+}
+
+export type HonestyFlagType =
+  | "unsupported_claim"
+  | "evidence_conflict"
+  | "guideline_origin_mismatch";
+
+export interface HonestyFlag {
+  flag_type: HonestyFlagType;
+  sentence_index: number | null;
+  sentence: string;
+  reason: string;
+  cited_chunk_ids: string[];
+  conflicting_regions: string[];
+  conflicting_sources: string[];
+}
+
+export interface RedFlagAlert {
+  detected: boolean;
+  category: string | null;
+  banner: string | null;
+  matched_terms: string[];
+}
+
+export interface OrchestratorResponse {
+  answer: string;
+  red_flag: RedFlagAlert;
+  citations: CitationMetadata[];
+  honesty_flags: HonestyFlag[];
+  classification?: {
+    intent: string;
+    specialty: string;
+    entities: string[];
+    calculator_hint?: string | null;
+    diagnosis_cds_blocked?: boolean;
+  };
+  index_version: string;
+  latency_ms: number;
+  fallback_used: boolean;
+  disclaimer?: string;
+}
+
+export type FeedbackReason = "helpful" | "incorrect" | "unsafe";
+
+export interface MessageFeedback {
+  rating: "up" | "down";
+  reason: FeedbackReason;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  createdAt: string;
+  redFlag?: RedFlagAlert | null;
+  citations?: CitationMetadata[];
+  honestyFlags?: HonestyFlag[];
+  indexVersion?: string;
+  fallbackUsed?: boolean;
+  isStreaming?: boolean;
+  feedback?: MessageFeedback | null;
+}
+
+export interface Conversation {
+  id: string;
+  title: string;
+  specialty: ClinicalSpecialty;
+  updatedAt: string;
+  messages: ChatMessage[];
+}
+
+export interface PatientContext {
+  age: string;
+  sex: "" | "female" | "male" | "other";
+  weight_kg: string;
+  pregnancy: boolean;
+  allergies: string;
+  egfr: string;
+  current_meds: string;
+}
+
+export interface JsonSchemaProperty {
+  type?: string;
+  title?: string;
+  description?: string;
+  enum?: string[];
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  exclusiveMinimum?: number;
+  anyOf?: Array<{ type?: string; minimum?: number; maximum?: number }>;
+}
+
+export interface CalculatorInfo {
+  calculator_id: string;
+  name: string;
+  category: string;
+  description: string;
+  required_fields: string[];
+  input_schema: {
+    properties?: Record<string, JsonSchemaProperty>;
+    required?: string[];
+  };
+  published_reference: string;
+  clinical_signoff_status: "pending_clinician_signoff";
+}
+
+export interface CalculatorOutput {
+  calculator_id: string;
+  result_value: number;
+  unit: string;
+  interpretation: string;
+  formula_working: string;
+  published_reference: string;
+  clinical_signoff_status: "pending_clinician_signoff";
+  disclaimer: string;
+}
+
+export interface ReviewerDoctorProfile {
+  sub: string;
+  email: string;
+  full_name: string;
+  nmc_registration_no?: string | null;
+  state_medical_council?: string | null;
+  specialty?: string | null;
+  verification_status: "UNVERIFIED" | "PENDING" | "VERIFIED" | "REJECTED";
+  verified_at?: string | null;
+  annual_reverify_due?: string | null;
+  decision_reason?: string | null;
+  reviewed_by?: string | null;
+  updated_at?: string | null;
+}

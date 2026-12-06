@@ -25,6 +25,10 @@ class DoctorAuthRepository(Protocol):
 
     def get_profile(self, sub: str) -> DoctorProfile | None: ...
 
+    def list_profiles(
+        self, status: VerificationStatus | None = None
+    ) -> list[DoctorProfile]: ...
+
     def submit_verification(
         self,
         *,
@@ -128,6 +132,21 @@ class SqliteDoctorAuthRepository:
         if row is None:
             return None
         return DoctorProfile(**dict(row))
+
+    def list_profiles(
+        self, status: VerificationStatus | None = None
+    ) -> list[DoctorProfile]:
+        if status is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM doctor_profiles WHERE verification_status = ? "
+                "ORDER BY updated_at DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM doctor_profiles ORDER BY updated_at DESC"
+            ).fetchall()
+        return [DoctorProfile(**dict(r)) for r in rows]
 
     def submit_verification(
         self,
@@ -388,6 +407,26 @@ class DynamoDoctorAuthRepository:
         if not item:
             return None
         return DoctorProfile(**item)
+
+    def list_profiles(
+        self, status: VerificationStatus | None = None
+    ) -> list[DoctorProfile]:
+        from boto3.dynamodb.conditions import Attr  # type: ignore[import-not-found, import-untyped]
+
+        scan_kwargs: dict[str, Any] = {}
+        if status is not None:
+            scan_kwargs["FilterExpression"] = Attr("verification_status").eq(status)
+
+        profiles: list[DoctorProfile] = []
+        resp = self._profiles_table.scan(**scan_kwargs)
+        profiles.extend(DoctorProfile(**item) for item in resp.get("Items", []))
+        while "LastEvaluatedKey" in resp:
+            scan_kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+            resp = self._profiles_table.scan(**scan_kwargs)
+            profiles.extend(DoctorProfile(**item) for item in resp.get("Items", []))
+
+        profiles.sort(key=lambda p: p.updated_at or "", reverse=True)
+        return profiles
 
     def submit_verification(
         self,

@@ -260,3 +260,61 @@ def test_clinical_reviewer_rejection_requires_reason_and_blocks_access(
 
     current_user["user"] = doctor
     assert client.get("/clinical/status").status_code == 403
+
+
+def test_list_doctors_queue_requires_clinical_reviewer_and_filters_status(
+    tmp_path: Path,
+) -> None:
+    repo = SqliteDoctorAuthRepository(str(tmp_path / "queue.db"))
+    doc_pending = DoctorIdentity(sub="doc-p1", email="pending@hospital.in")
+    doc_verified = DoctorIdentity(sub="doc-v1", email="verified@hospital.in")
+    reviewer = DoctorIdentity(
+        sub="rev-q1",
+        email="reviewer@docpedia.in",
+        groups=["ClinicalReviewer"],
+    )
+
+    repo.submit_verification(
+        sub=doc_pending.sub,
+        email=doc_pending.email,
+        full_name="Dr. Pending One",
+        nmc_registration_no="KMC-10001",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Pediatrics",
+    )
+    repo.submit_verification(
+        sub=doc_verified.sub,
+        email=doc_verified.email,
+        full_name="Dr. Verified Two",
+        nmc_registration_no="DMC-20002",
+        state_medical_council="Delhi Medical Council",
+        specialty="General / Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=doc_verified.sub,
+        reviewer_sub=reviewer.sub,
+        decision="VERIFIED",
+        reason="NMC confirmed",
+    )
+
+    app = create_app(Settings(), repository=repo)
+    current_user: dict[str, DoctorIdentity] = {"user": doc_pending}
+    app.dependency_overrides[get_current_doctor] = lambda: current_user["user"]
+    client = TestClient(app)
+
+    # Non-reviewer gets HTTP 403
+    assert client.get("/admin/doctors").status_code == 403
+    assert client.get("/admin/doctors?status=PENDING").status_code == 403
+
+    # Reviewer gets full list and filtered list
+    current_user["user"] = reviewer
+    all_resp = client.get("/admin/doctors")
+    assert all_resp.status_code == 200
+    assert {item["sub"] for item in all_resp.json()} == {"doc-p1", "doc-v1"}
+
+    pending_resp = client.get("/admin/doctors?status=PENDING")
+    assert pending_resp.status_code == 200
+    pending_items = pending_resp.json()
+    assert len(pending_items) == 1
+    assert pending_items[0]["sub"] == "doc-p1"
+    assert pending_items[0]["verification_status"] == "PENDING"

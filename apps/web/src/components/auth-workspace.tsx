@@ -8,11 +8,13 @@ import {
   KeyRound,
   Lock,
   ShieldCheck,
-  UserCheck,
   UserPlus,
 } from "lucide-react";
 
+import { CalculatorsPanel } from "@/components/calculators-panel";
+import { ClinicalChat } from "@/components/clinical-chat";
 import { ClinicalStatus } from "@/components/clinical-status";
+import { ReviewerQueue } from "@/components/reviewer-queue";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,6 +47,8 @@ import {
   signOutDoctor,
   signUpDoctor,
 } from "@/lib/cognito-auth";
+import { useClinicalStore } from "@/lib/clinical-store";
+import type { ClinicalModule } from "@/lib/clinical-types";
 import {
   type DocPediaRuntimeConfig,
   loadRuntimeConfig,
@@ -168,12 +172,12 @@ export function AuthWorkspace({
   const [stateCouncil, setStateCouncil] = useState(STATE_MEDICAL_COUNCILS[0]);
   const [specialty, setSpecialty] = useState(MEDICAL_SPECIALTIES[0]);
 
-  // ClinicalReviewer form state
-  const [reviewTargetSub, setReviewTargetSub] = useState("");
-  const [reviewDecision, setReviewDecision] = useState<"VERIFIED" | "REJECTED">(
-    "VERIFIED"
-  );
-  const [reviewReason, setReviewReason] = useState("");
+  // Workspace module routing
+  const activeModule = useClinicalStore((s) => s.activeModule);
+  const setActiveModule = useClinicalStore((s) => s.setActiveModule);
+  const initForDoctor = useClinicalStore((s) => s.initForDoctor);
+  const resetWorkspace = useClinicalStore((s) => s.resetWorkspace);
+  const [drugSafetyMode, setDrugSafetyMode] = useState(false);
 
   // Feedback & idle state
   const [authBusy, setAuthBusy] = useState(false);
@@ -224,6 +228,9 @@ export function AuthWorkspace({
         }
         const payload = (await res.json()) as MePayload;
         setMe(payload);
+        if (payload.profile.verification_status === "VERIFIED") {
+          initForDoctor(payload.sub);
+        }
         if (payload.profile.full_name) {
           setRegFullName(payload.profile.full_name);
         }
@@ -235,7 +242,7 @@ export function AuthWorkspace({
         setProfileLoading(false);
       }
     },
-    []
+    [initForDoctor]
   );
 
   // Initialize runtime config and stored session
@@ -260,6 +267,7 @@ export function AuthWorkspace({
 
   const handleSignOut = useCallback(async () => {
     await signOutDoctor(cognitoConfig, tokens?.accessToken);
+    resetWorkspace();
     setTokens(null);
     setMe(null);
     setIdleWarningSecondsLeft(null);
@@ -267,7 +275,7 @@ export function AuthWorkspace({
     setPassword("");
     setTotpCode("");
     setAuthNotice("You have signed out cleanly.");
-  }, [cognitoConfig, tokens?.accessToken]);
+  }, [cognitoConfig, tokens?.accessToken, resetWorkspace]);
 
   // 15-minute idle session timeout enforcement (Blueprint 10.1)
   useEffect(() => {
@@ -599,68 +607,26 @@ export function AuthWorkspace({
     }
   };
 
-  const handleReviewerDecision = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setVerifyError(null);
-    setVerifyNotice(null);
-    if (!runtimeConfig || !tokens || !reviewTargetSub.trim()) {
-      setVerifyError("Enter the target doctor subject ID (sub).");
-      return;
-    }
-    if (reviewDecision === "REJECTED" && !reviewReason.trim()) {
-      setVerifyError("Provide a reason when rejecting a doctor verification.");
-      return;
-    }
-
-    setVerifyBusy(true);
-    try {
-      const res = await fetch(
-        `${runtimeConfig.apiUrl}/admin/doctors/${encodeURIComponent(reviewTargetSub.trim())}/decision`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-            Authorization: `Bearer ${tokens.idToken}`,
-          },
-          body: JSON.stringify({
-            decision: reviewDecision,
-            reason: reviewReason.trim() || undefined,
-          }),
-        }
-      );
-
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => null)) as {
-          detail?: string;
-        } | null;
-        throw new Error(errBody?.detail ?? `Decision failed (HTTP ${res.status})`);
-      }
-
-      const updated = (await res.json()) as DoctorProfile;
-      if (me && updated.sub === me.sub) {
-        setMe({ ...me, profile: updated });
-      }
-      setVerifyNotice(
-        `Updated verification status for ${updated.sub} to ${updated.verification_status}.`
-      );
-    } catch (err) {
-      setVerifyError(
-        err instanceof Error ? err.message : "Reviewer decision failed"
-      );
-    } finally {
-      setVerifyBusy(false);
-    }
-  };
-
   const verificationStatus = me?.profile.verification_status ?? null;
   const isClinicalReviewer = Boolean(me?.groups.includes("ClinicalReviewer"));
+
+  const handleSelectModule = (
+    mod: ClinicalModule,
+    options?: { drugSafety?: boolean }
+  ) => {
+    setActiveModule(mod);
+    setDrugSafetyMode(Boolean(options?.drugSafety));
+  };
 
   return (
     <WorkspaceShell
       isAuthenticated={Boolean(tokens)}
       doctorEmail={me?.email ?? (tokens ? email : null)}
       verificationStatus={verificationStatus}
+      isClinicalReviewer={isClinicalReviewer}
+      activeModule={activeModule}
+      drugSafetyMode={drugSafetyMode}
+      onSelectModule={handleSelectModule}
       onSignOut={() => void handleSignOut()}
       idleWarningSecondsLeft={idleWarningSecondsLeft}
       onExtendSession={() => {
@@ -1109,100 +1075,78 @@ export function AuthWorkspace({
       ) : null}
 
       {tokens && me && me.profile.verification_status === "VERIFIED" ? (
-        <section aria-labelledby="verified-doctor-banner">
-          <Alert variant="success">
-            <CheckCircle2 aria-hidden="true" />
-            <AlertTitle id="verified-doctor-banner">
-              Verified Medical Professional Access Active
-            </AlertTitle>
-            <AlertDescription>
-              <p>
-                Registered under{" "}
-                <span className="font-mono font-semibold">
-                  {me.profile.nmc_registration_no}
-                </span>{" "}
-                ({me.profile.state_medical_council}) · Specialty:{" "}
-                <strong>{me.profile.specialty}</strong>.
-              </p>
-              {me.profile.annual_reverify_due ? (
-                <p className="text-xs">
-                  Annual re-verification due:{" "}
-                  {me.profile.annual_reverify_due.slice(0, 10)}
+        <>
+          <section aria-labelledby="verified-doctor-banner">
+            <Alert variant="success">
+              <CheckCircle2 aria-hidden="true" />
+              <AlertTitle id="verified-doctor-banner">
+                Verified Medical Professional Access Active
+              </AlertTitle>
+              <AlertDescription>
+                <p>
+                  Registered under{" "}
+                  <span className="font-mono font-semibold">
+                    {me.profile.nmc_registration_no}
+                  </span>{" "}
+                  ({me.profile.state_medical_council}) · Specialty:{" "}
+                  <strong>{me.profile.specialty}</strong>.
+                  {me.profile.annual_reverify_due ? (
+                    <span className="ml-2 text-xs">
+                      Re-verify due: {me.profile.annual_reverify_due.slice(0, 10)}
+                    </span>
+                  ) : null}
                 </p>
-              ) : null}
-            </AlertDescription>
-          </Alert>
-        </section>
+              </AlertDescription>
+            </Alert>
+          </section>
+
+          {activeModule === "chat" && runtimeConfig ? (
+            <ClinicalChat
+              apiUrl={runtimeConfig.apiUrl}
+              idToken={tokens.idToken}
+              drugSafetyMode={drugSafetyMode}
+            />
+          ) : null}
+
+          {activeModule === "calculators" && runtimeConfig ? (
+            <CalculatorsPanel
+              apiUrl={runtimeConfig.apiUrl}
+              idToken={tokens.idToken}
+            />
+          ) : null}
+
+          {activeModule === "reviewer" && isClinicalReviewer && runtimeConfig ? (
+            <ReviewerQueue
+              apiUrl={runtimeConfig.apiUrl}
+              idToken={tokens.idToken}
+              onDecisionApplied={() =>
+                fetchMeProfile(runtimeConfig.apiUrl, tokens.idToken)
+              }
+            />
+          ) : null}
+
+          {activeModule === "status" ? (
+            <ClinicalStatus apiBaseUrl={runtimeConfig?.apiUrl} />
+          ) : null}
+        </>
       ) : null}
 
-      {tokens && isClinicalReviewer ? (
-        <section aria-labelledby="clinical-reviewer-heading">
-          <Card>
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <UserCheck className="size-5 text-primary" aria-hidden="true" />
-                <CardTitle id="clinical-reviewer-heading">
-                  ClinicalReviewer Verification Decision
-                </CardTitle>
-              </div>
-              <CardDescription>
-                Approve or reject a submitted doctor registration (audit-logged).
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <form
-                onSubmit={handleReviewerDecision}
-                className="flex flex-col gap-3"
-              >
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="reviewer-target-sub">Doctor Subject ID (sub)</Label>
-                  <Input
-                    id="reviewer-target-sub"
-                    type="text"
-                    required
-                    value={reviewTargetSub}
-                    onChange={(e) => setReviewTargetSub(e.target.value)}
-                    placeholder="Cognito user sub"
-                  />
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="reviewer-decision">Decision</Label>
-                  <select
-                    id="reviewer-decision"
-                    value={reviewDecision}
-                    onChange={(e) =>
-                      setReviewDecision(
-                        e.target.value as "VERIFIED" | "REJECTED"
-                      )
-                    }
-                    className="h-9 w-full rounded-md border border-border bg-background px-3 py-1 text-sm text-foreground"
-                  >
-                    <option value="VERIFIED">VERIFIED</option>
-                    <option value="REJECTED">REJECTED</option>
-                  </select>
-                </div>
-                <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="reviewer-reason">
-                    Review Note / Rejection Reason
-                  </Label>
-                  <Input
-                    id="reviewer-reason"
-                    type="text"
-                    value={reviewReason}
-                    onChange={(e) => setReviewReason(e.target.value)}
-                    placeholder="Verified against NMC register"
-                  />
-                </div>
-                <Button type="submit" disabled={verifyBusy}>
-                  Submit Review Decision
-                </Button>
-              </form>
-            </CardContent>
-          </Card>
-        </section>
+      {tokens &&
+      isClinicalReviewer &&
+      runtimeConfig &&
+      me?.profile.verification_status !== "VERIFIED" ? (
+        <ReviewerQueue
+          apiUrl={runtimeConfig.apiUrl}
+          idToken={tokens.idToken}
+          onDecisionApplied={() =>
+            fetchMeProfile(runtimeConfig.apiUrl, tokens.idToken)
+          }
+        />
       ) : null}
 
-      <ClinicalStatus apiBaseUrl={runtimeConfig?.apiUrl} />
+      {me?.profile.verification_status !== "VERIFIED" ? (
+        <ClinicalStatus apiBaseUrl={runtimeConfig?.apiUrl} />
+      ) : null}
     </WorkspaceShell>
   );
 }

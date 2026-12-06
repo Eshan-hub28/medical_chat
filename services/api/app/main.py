@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -19,6 +19,7 @@ from app.models import (
     DoctorProfile,
     MeResponse,
     VerificationDecisionRequest,
+    VerificationStatus,
     VerificationSubmissionRequest,
 )
 from app.repository import DoctorAuthRepository, build_repository
@@ -162,6 +163,19 @@ def create_app(
             state_medical_council=payload.state_medical_council,
             specialty=payload.specialty,
         )
+
+    @application.get(
+        "/admin/doctors",
+        response_model=list[DoctorProfile],
+        tags=["admin"],
+        summary="List doctor credential verification requests (ClinicalReviewer only)",
+    )
+    def list_doctor_verifications(
+        _reviewer: Annotated[DoctorIdentity, Depends(require_clinical_reviewer)],
+        repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+        status_filter: Annotated[VerificationStatus | None, Query(alias="status")] = None,
+    ) -> list[DoctorProfile]:
+        return repo.list_profiles(status=status_filter)
 
     @application.post(
         "/admin/doctors/{target_sub}/decision",
