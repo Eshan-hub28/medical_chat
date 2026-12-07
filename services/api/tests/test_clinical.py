@@ -292,3 +292,56 @@ def test_clinical_chat_accepts_frontend_follow_up_payload_with_patient_context_a
     assert resp.headers["content-type"].startswith("text/event-stream")
     events = _parse_sse_events(resp.text)
     assert events[-1][0] == "done"
+
+
+def test_clinical_chat_returns_503_retry_after_20_when_knowledge_base_waking(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.retrieval import KnowledgeBaseWaking
+
+    def _waking_fetcher(_q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+        raise KnowledgeBaseWaking("Aurora cluster auto-resuming")
+
+    repo = SqliteDoctorAuthRepository(str(tmp_path / "waking_test.db"))
+    sub = "doc-verified-waking"
+    identity = DoctorIdentity(sub=sub, email=f"{sub}@hospital.in", full_name="Dr. Priya Nair")
+    repo.submit_verification(
+        sub=sub,
+        email=identity.email,
+        full_name="Dr. Priya Nair",
+        nmc_registration_no="KMC-99882",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=sub,
+        reviewer_sub="reviewer-1",
+        decision="VERIFIED",
+        reason="Verified against NMC register",
+    )
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_waking_fetcher),
+        bedrock_client=_MockBedrock("unused"),
+        enable_diagnosis_cds=False,
+    )
+    app = create_app(Settings(), repository=repo, orchestrator=orch)
+    app.dependency_overrides[get_current_doctor] = lambda: identity
+    client = TestClient(app)
+
+    # 1. Non-streaming request -> HTTP 503 + Retry-After: 20
+    resp_json = client.post(
+        "/clinical/chat",
+        json={"query": "First-line metformin dose in type 2 diabetes", "stream": False},
+    )
+    assert resp_json.status_code == 503
+    assert resp_json.headers["retry-after"] == "20"
+    assert resp_json.json() == {"error": "knowledge_base_waking", "retry_after_s": 20}
+
+    # 2. Streaming request (with red flag before retrieval) -> STILL returns HTTP 503, not 200 SSE!
+    resp_sse = client.post(
+        "/clinical/chat",
+        json={"query": "Chest pain with diaphoresis and ACS aspirin dose", "stream": True},
+    )
+    assert resp_sse.status_code == 503
+    assert resp_sse.headers["retry-after"] == "20"
+    assert resp_sse.json() == {"error": "knowledge_base_waking", "retry_after_s": 20}

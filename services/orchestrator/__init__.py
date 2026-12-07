@@ -11,6 +11,7 @@ from .models import (
     RedFlagAlert,
 )
 from .pipeline import ClinicalOrchestrator
+from .retrieval import KnowledgeBaseWaking
 from .retriever import HybridRetriever
 
 __all__ = [
@@ -19,6 +20,7 @@ __all__ = [
     "HonestyFlag",
     "HybridRetriever",
     "INDIAN_GUIDELINE_ORGS",
+    "KnowledgeBaseWaking",
     "OrchestratorRequest",
     "OrchestratorResponse",
     "QueryClassification",

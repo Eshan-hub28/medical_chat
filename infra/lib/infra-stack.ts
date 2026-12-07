@@ -271,6 +271,13 @@ export class InfraStack extends cdk.Stack {
       description: 'Least-privilege execution role for DocPedia FastAPI Lambda',
     });
     apiLogGroup.grantWrite(apiLambdaRole);
+    apiLambdaRole.addManagedPolicy(
+      iam.ManagedPolicy.fromManagedPolicyArn(
+        this,
+        'DocPediaDataApiPolicy',
+        cdk.Fn.importValue('DocPediaDataApiPolicyArn'),
+      ),
+    );
 
     apiLambdaRole.addToPolicy(
       new iam.PolicyStatement({
@@ -350,16 +357,21 @@ export class InfraStack extends cdk.Stack {
             '-c',
             [
               'pip install --no-cache-dir -r api/requirements-lambda.txt -t /asset-output',
-              'mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator',
+              'mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator /asset-output/orchestrator/retrieval',
               'cp api/app/*.py /asset-output/app/',
               'cp tools/*.py /asset-output/tools/',
               'cp orchestrator/*.py /asset-output/orchestrator/',
+              'cp orchestrator/retrieval/*.py /asset-output/orchestrator/retrieval/',
             ].join(' && '),
           ],
         },
       }),
       environment: {
         ENVIRONMENT: 'chat-dev',
+        RETRIEVAL_BACKEND: 'aurora',
+        DB_CLUSTER_ARN: cdk.Fn.importValue('DocPediaDataClusterArn'),
+        DB_SECRET_ARN: cdk.Fn.importValue('DocPediaDataSecretArn'),
+        DB_NAME: cdk.Fn.importValue('DocPediaDataDbName'),
         ENABLE_DIAGNOSIS_CDS: 'false',
         BEDROCK_FAST_MODEL_ID: bedrockFastModelId,
         BEDROCK_ANSWER_MODEL_ID: bedrockAnswerModelId,

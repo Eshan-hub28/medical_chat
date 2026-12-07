@@ -7,80 +7,32 @@ import json
 import math
 import os
 import re
+import sys
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from .models import CitationMetadata
+from .retrieval import (
+    DEFAULT_LOCAL_DATABASE_URL,
+    Candidate,
+    KnowledgeBaseWaking,
+    RetrievalBackend,
+    RetrievalConfig,
+    RetrievalConfigError,
+    build_backend,
+    resolve_database_url,
+)
+from .retrieval import (
+    search as retrieval_search,
+)
 
-DEFAULT_DATABASE_URL = "postgresql://docpedia:docpedia_local_dev@localhost:5433/docpedia"
+DEFAULT_DATABASE_URL = DEFAULT_LOCAL_DATABASE_URL
 DEFAULT_EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v2:0"
 EMBEDDING_DIM = 512
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
-
-_HYBRID_CANDIDATE_SQL = """
-WITH vec_candidates AS (
-    SELECT
-        chunk_id,
-        (1.0 - (embedding <=> %s::vector)) AS vector_score,
-        ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS vec_rank
-    FROM chunks
-    WHERE is_expired = FALSE
-    ORDER BY embedding <=> %s::vector ASC
-    LIMIT %s
-),
-bm25_candidates AS (
-    SELECT
-        chunk_id,
-        ts_rank_cd(search_tsv, websearch_to_tsquery('english', %s)) AS bm25_score,
-        ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(search_tsv, websearch_to_tsquery('english', %s)) DESC
-        ) AS bm25_rank
-    FROM chunks
-    WHERE is_expired = FALSE
-      AND search_tsv @@ websearch_to_tsquery('english', %s)
-    ORDER BY bm25_score DESC
-    LIMIT %s
-),
-fused AS (
-    SELECT
-        COALESCE(v.chunk_id, b.chunk_id) AS chunk_id,
-        COALESCE(v.vector_score, 0.0) AS vector_score,
-        COALESCE(b.bm25_score, 0.0) AS bm25_score,
-        (
-            COALESCE(1.0 / (60.0 + v.vec_rank), 0.0)
-            + COALESCE(1.0 / (60.0 + b.bm25_rank), 0.0)
-        ) AS rrf_score
-    FROM vec_candidates v
-    FULL OUTER JOIN bm25_candidates b ON v.chunk_id = b.chunk_id
-)
-SELECT
-    c.chunk_id,
-    c.source_id,
-    c.source_org,
-    c.title,
-    c.specialty,
-    c.region,
-    c.year,
-    c.evidence_tier,
-    c.topic_key,
-    c.direction,
-    c.source_url,
-    c.parent_section,
-    c.needs_freshness_review,
-    c.is_expired,
-    c.index_version,
-    c.text,
-    f.vector_score,
-    f.bm25_score,
-    f.rrf_score
-FROM fused f
-JOIN chunks c ON c.chunk_id = f.chunk_id
-ORDER BY f.rrf_score DESC
-LIMIT %s;
-"""
 
 
 @dataclass(frozen=True)
@@ -91,11 +43,25 @@ class RetrievalResult:
     error: str | None = None
 
 
-def resolve_database_url(explicit: str | None = None) -> str:
-    raw = (explicit or os.getenv("DATABASE_URL") or DEFAULT_DATABASE_URL).strip()
-    if raw.startswith("postgresql+psycopg://"):
-        return "postgresql://" + raw[len("postgresql+psycopg://") :]
-    return raw
+def candidate_to_citation(candidate: Candidate) -> CitationMetadata:
+    """Map a unified retrieval Candidate onto CitationMetadata without dropping fields."""
+    return CitationMetadata(
+        chunk_id=candidate.chunk_id,
+        source_id=candidate.source_id,
+        source_org=candidate.source_org,
+        title=candidate.title,
+        year=candidate.year,
+        evidence_tier=candidate.evidence_tier,
+        source_url=candidate.source_url,
+        parent_section=candidate.parent_section,
+        needs_freshness_review=candidate.needs_freshness_review,
+        is_expired=candidate.is_expired,
+        text=candidate.text,
+        topic_key=candidate.topic_key,
+        direction=candidate.direction,
+        region=candidate.region,
+        score=float(candidate.rrf_score),
+    )
 
 
 def hash_embed(text: str, dimensions: int = EMBEDDING_DIM) -> list[float]:
@@ -217,6 +183,7 @@ class HybridRetriever:
         max_per_source_org: int = 3,
         candidate_fetcher: Callable[[str, int], tuple[list[CitationMetadata], str]] | None = None,
         bedrock_client: Any | None = None,
+        backend: RetrievalBackend | None = None,
     ) -> None:
         self.database_url = resolve_database_url(database_url)
         self.aws_region = aws_region
@@ -226,6 +193,23 @@ class HybridRetriever:
         self.max_per_source_org = max_per_source_org
         self._candidate_fetcher = candidate_fetcher
         self._bedrock_client = bedrock_client
+        self._backend: RetrievalBackend | None = backend
+
+        # Validate RETRIEVAL_BACKEND eagerly at startup unless running inside mocked unit tests
+        # (where create_app() runs at import time without RETRIEVAL_BACKEND in the shell).
+        if (
+            self._candidate_fetcher is None
+            and self._backend is None
+            and (os.getenv("RETRIEVAL_BACKEND") is not None or "pytest" not in sys.modules)
+        ):
+            self._backend = self._build_configured_backend()
+
+    def _build_configured_backend(self) -> RetrievalBackend:
+        config = RetrievalConfig.from_env(
+            database_url=self.database_url,
+            aws_region=self.aws_region,
+        )
+        return build_backend(config)
 
     def retrieve(self, query: str) -> RetrievalResult:
         """Fetch 20-25 candidates, filter expired rows, diversify, and tier-order."""
@@ -235,7 +219,9 @@ class HybridRetriever:
                     query, self.candidate_limit
                 )
             else:
-                raw_candidates, index_version = self._query_postgres(query)
+                raw_candidates, index_version = self._query_via_retrieval(query)
+        except (KnowledgeBaseWaking, RetrievalConfigError):
+            raise
         except Exception as exc:
             return RetrievalResult(
                 citations=[],
@@ -255,9 +241,9 @@ class HybridRetriever:
             db_available=True,
         )
 
-    def _query_postgres(self, query: str) -> tuple[list[CitationMetadata], str]:
-        import psycopg
-        from pgvector.psycopg import register_vector
+    def _query_via_retrieval(self, query: str) -> tuple[list[CitationMetadata], str]:
+        if self._backend is None:
+            self._backend = self._build_configured_backend()
 
         embedding = embed_query_titan(
             query,
@@ -266,68 +252,15 @@ class HybridRetriever:
             bedrock_client=self._bedrock_client,
         )
 
-        with psycopg.connect(self.database_url, connect_timeout=3) as conn:
-            register_vector(conn)
-            with conn.cursor() as cur:
-                cur.execute(
-                    _HYBRID_CANDIDATE_SQL,
-                    (
-                        embedding,
-                        embedding,
-                        embedding,
-                        self.candidate_limit,
-                        query,
-                        query,
-                        query,
-                        self.candidate_limit,
-                        self.candidate_limit,
-                    ),
-                )
-                rows = cur.fetchall()
-
-        candidates: list[CitationMetadata] = []
-        index_version = "pgvector-v1"
-        for row in rows:
-            (
-                chunk_id,
-                source_id,
-                source_org,
-                title,
-                _specialty,
-                region,
-                year,
-                evidence_tier,
-                topic_key,
-                direction,
-                source_url,
-                parent_section,
-                needs_freshness_review,
-                is_expired,
-                row_index_version,
-                text,
-                _vector_score,
-                _bm25_score,
-                rrf_score,
-            ) = row
-            if row_index_version:
-                index_version = str(row_index_version)
-            candidates.append(
-                CitationMetadata(
-                    chunk_id=str(chunk_id),
-                    source_id=str(source_id or ""),
-                    source_org=str(source_org),
-                    title=str(title),
-                    year=int(year) if year is not None else None,
-                    evidence_tier=int(evidence_tier or 6),
-                    source_url=str(source_url or ""),
-                    parent_section=str(parent_section or ""),
-                    needs_freshness_review=bool(needs_freshness_review),
-                    is_expired=bool(is_expired),
-                    text=str(text),
-                    topic_key=str(topic_key) if topic_key else None,
-                    direction=str(direction) if direction else None,
-                    region=str(region) if region else None,
-                    score=float(rrf_score or 0.0),
-                )
-            )
+        rows = retrieval_search(
+            query,
+            embedding,
+            self.candidate_limit,
+            backend=self._backend,
+        )
+        candidates = [candidate_to_citation(candidate) for candidate in rows]
+        index_version = next(
+            (c.index_version for c in rows if c.index_version),
+            "pgvector-v1",
+        )
         return candidates, index_version

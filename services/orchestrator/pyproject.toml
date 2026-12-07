@@ -21,7 +21,7 @@ dev = [
 ]
 
 [tool.setuptools]
-packages = ["orchestrator"]
+packages = ["orchestrator", "orchestrator.retrieval"]
 
 [tool.setuptools.package-dir]
 orchestrator = "."

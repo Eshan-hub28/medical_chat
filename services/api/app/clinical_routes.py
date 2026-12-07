@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import ValidationError
 
 from app.auth import get_repository, require_verified_doctor
@@ -26,6 +26,7 @@ if str(_SERVICES_ROOT) not in sys.path:
 
 from orchestrator.models import OrchestratorRequest, OrchestratorResponse  # noqa: E402
 from orchestrator.pipeline import ClinicalOrchestrator  # noqa: E402
+from orchestrator.retrieval import KnowledgeBaseWaking  # noqa: E402
 from orchestrator.retriever import HybridRetriever  # noqa: E402
 from tools.calculators import (  # noqa: E402
     CalculatorInfo,
@@ -56,6 +57,15 @@ def build_default_orchestrator(settings: Settings) -> ClinicalOrchestrator:
 
 def _format_sse(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+def _kb_waking_response(exc: KnowledgeBaseWaking) -> JSONResponse:
+    retry_after = int(exc.retry_after_s)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"error": "knowledge_base_waking", "retry_after_s": retry_after},
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 def create_clinical_router() -> APIRouter:
@@ -119,7 +129,10 @@ def create_clinical_router() -> APIRouter:
         orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> Any:
         if not payload.stream:
-            response = orchestrator.run(payload)
+            try:
+                response = orchestrator.run(payload)
+            except KnowledgeBaseWaking as exc:
+                return _kb_waking_response(exc)
             repo.record_clinical_audit(
                 sub=verified_profile.sub,
                 event_type="CLINICAL_QUERY",
@@ -130,8 +143,18 @@ def create_clinical_router() -> APIRouter:
             )
             return response
 
+        stream_iter = iter(orchestrator.stream_chat(payload))
+        buffered_events: list[dict[str, Any]] = []
+        try:
+            for item in stream_iter:
+                buffered_events.append(item)
+                if item.get("event") in {"token", "citations", "honesty_flags", "done"}:
+                    break
+        except KnowledgeBaseWaking as exc:
+            return _kb_waking_response(exc)
+
         def _event_stream() -> Iterator[str]:
-            for item in orchestrator.stream_chat(payload):
+            def _handle(item: dict[str, Any]) -> str:
                 event_name = item["event"]
                 data = item["data"]
                 if event_name == "done":
@@ -148,7 +171,12 @@ def create_clinical_router() -> APIRouter:
                         honesty_flags=flag_types,
                         latency_ms=int(data.get("latency_ms", 0)),
                     )
-                yield _format_sse(event_name, data)
+                return _format_sse(event_name, data)
+
+            for item in buffered_events:
+                yield _handle(item)
+            for item in stream_iter:
+                yield _handle(item)
 
         return StreamingResponse(
             _event_stream(),

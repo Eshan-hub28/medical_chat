@@ -237,10 +237,17 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
     const roles = template.findResources('AWS::IAM::Role');
     for (const [logicalId, resource] of Object.entries(roles)) {
       const managedArns = resource.Properties?.ManagedPolicyArns ?? [];
-      expect({ logicalId, managedArns }).toEqual({
-        logicalId,
-        managedArns: [],
-      });
+      if (logicalId.startsWith('ApiHandlerRole')) {
+        expect({ logicalId, managedArns }).toEqual({
+          logicalId,
+          managedArns: [{ 'Fn::ImportValue': 'DocPediaDataApiPolicyArn' }],
+        });
+      } else {
+        expect({ logicalId, managedArns }).toEqual({
+          logicalId,
+          managedArns: [],
+        });
+      }
 
       const inlinePolicies = resource.Properties?.Policies ?? [];
       for (const policy of inlinePolicies) {
@@ -265,6 +272,20 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         }
       }
     }
+  });
+
+  test('configures API Lambda with Aurora Data API retrieval env vars and imported policy', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({
+          ENVIRONMENT: 'chat-dev',
+          RETRIEVAL_BACKEND: 'aurora',
+          DB_CLUSTER_ARN: { 'Fn::ImportValue': 'DocPediaDataClusterArn' },
+          DB_SECRET_ARN: { 'Fn::ImportValue': 'DocPediaDataSecretArn' },
+          DB_NAME: { 'Fn::ImportValue': 'DocPediaDataDbName' },
+        }),
+      },
+    });
   });
 
   test('exposes required stack outputs for CloudFront, HTTP API, and Cognito', () => {
