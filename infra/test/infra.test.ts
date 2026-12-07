@@ -166,6 +166,34 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
       AuthorizationType: 'JWT',
       AuthorizerId: Match.anyValue(),
     });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'GET /clinical/{proxy+}',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+  });
+
+  test('grants ApiHandlerRole least-privilege Bedrock InvokeModel permissions without wildcards', () => {
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: 'Allow',
+            Action: [
+              'bedrock:InvokeModel',
+              'bedrock:InvokeModelWithResponseStream',
+            ],
+            Resource: [
+              'arn:aws:bedrock:ap-south-1:718205845785:inference-profile/in.anthropic.claude-haiku-4-5-20251001-v1:0',
+              'arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+              'arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+              'arn:aws:bedrock:ap-south-1::foundation-model/amazon.titan-embed-text-v2:0',
+            ],
+          }),
+        ]),
+      },
+    });
   });
 
   test('deploys zero hourly-billed idle resources or NAT Gateways (Rule 10)', () => {

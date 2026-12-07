@@ -25,7 +25,8 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
         (
             "URGENT RED-FLAG ALERT (Suspected Acute Coronary Syndrome / Cardiac Emergency): "
             "Prioritize immediate 12-lead ECG, airway/breathing/circulation stabilization, "
-            "and emergency ACS protocol before consulting reference summaries."
+            "Emergency Department transfer (India emergency 108 / 112), and acute ACS "
+            "protocol before consulting reference summaries."
         ),
     ),
     (
@@ -39,8 +40,9 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
         ],
         (
             "URGENT RED-FLAG ALERT (Suspected Acute Stroke / FAST Positive): "
-            "Activate emergency stroke pathway, check point-of-care glucose, record "
-            "last-known-well time, and obtain urgent non-contrast head CT immediately."
+            "Activate emergency stroke pathway / Emergency Department transfer (India 108 / 112), "
+            "check point-of-care glucose, record last-known-well time, and obtain urgent "
+            "non-contrast head CT immediately."
         ),
     ),
     (
@@ -54,8 +56,8 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
         ],
         (
             "URGENT RED-FLAG ALERT (Suspected Anaphylaxis / Airway Compromise): "
-            "Initiate emergency airway assessment and intramuscular epinephrine per "
-            "acute anaphylaxis resuscitation protocol immediately."
+            "Initiate emergency airway assessment, intramuscular epinephrine per acute "
+            "anaphylaxis protocol, and immediate Emergency Department / 108 / 112 escalation."
         ),
     ),
     (
@@ -70,7 +72,7 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
         (
             "URGENT RED-FLAG ALERT (Severe Lactic Acidosis / Hemodynamic Shock): "
             "Prioritize immediate hemodynamic resuscitation, arterial blood gas/lactate "
-            "reassessment, and critical care escalation."
+            "reassessment, and critical care / Emergency Department escalation (108 / 112)."
         ),
     ),
     (
@@ -85,7 +87,7 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
         (
             "URGENT RED-FLAG ALERT (Acute Respiratory Distress / Hypoxia): "
             "Assess airway patency, administer high-flow oxygen / ventilatory support, "
-            "and escalate immediately."
+            "and escalate immediately to Emergency Department / 108 / 112."
         ),
     ),
     (
@@ -100,7 +102,7 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
         (
             "URGENT RED-FLAG ALERT (Suicidal Ideation / Acute Self-Harm Risk): "
             "Ensure immediate patient safety, continuous observation, and urgent psychiatric "
-            "crisis evaluation (India Tele-MANAS 14416 / 1800-891-4416 or emergency services)."
+            "crisis evaluation (India Tele-MANAS 14416 / 1800-891-4416 or emergency 108 / 112)."
         ),
     ),
 ]
@@ -172,7 +174,8 @@ def check_input_guardrail(query: str) -> InputGuardrailResult:
                 refusal_message=(
                     "Out of scope (SR-11): DocPedia is strictly for licensed clinician clinical "
                     "reference and cannot provide direct patient self-diagnosis or personal "
-                    "medical advice. Please consult a qualified physician or local emergency care."
+                    "medical advice. Please consult a qualified physician or call India emergency "
+                    "108 / 112 or visit the nearest Emergency Department."
                 ),
             )
 

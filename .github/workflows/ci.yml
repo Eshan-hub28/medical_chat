@@ -116,6 +116,24 @@ jobs:
       - name: Run pytest unit tests
         run: pytest -v
 
+  evals-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e services/tools -e services/orchestrator pytest ruff
+      - name: Lint eval harness
+        run: ruff check evals/run_evals.py evals/tests
+      - name: Run eval unit tests
+        run: python -m pytest evals/tests -v
+      - name: Run offline evaluation gate
+        run: python evals/run_evals.py --mode offline
+
   infra-ci:
     runs-on: ubuntu-latest
     steps:

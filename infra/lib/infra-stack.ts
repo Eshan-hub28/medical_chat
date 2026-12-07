@@ -280,6 +280,7 @@ export class InfraStack extends cdk.Stack {
           'dynamodb:PutItem',
           'dynamodb:UpdateItem',
           'dynamodb:Query',
+          'dynamodb:Scan',
           'dynamodb:DescribeTable',
         ],
         resources: [doctorProfilesTable.tableArn],
@@ -294,25 +295,50 @@ export class InfraStack extends cdk.Stack {
       }),
     );
 
+    apiLambdaRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [
+          'bedrock:InvokeModel',
+          'bedrock:InvokeModelWithResponseStream',
+        ],
+        resources: [
+          `arn:aws:bedrock:ap-south-1:${this.account}:inference-profile/${bedrockAnswerModelId}`,
+          'arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+          'arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+          `arn:aws:bedrock:ap-south-1::foundation-model/${bedrockEmbeddingModelId}`,
+        ],
+      }),
+    );
+
     const apiLambda = new lambda.Function(this, 'ApiHandlerFunction', {
       runtime: lambda.Runtime.PYTHON_3_12,
       architecture: lambda.Architecture.X86_64,
       handler: 'app.lambda_handler.handler',
       role: apiLambdaRole,
       logGroup: apiLogGroup,
-      timeout: cdk.Duration.seconds(15),
-      memorySize: 256,
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 512,
       description: 'DocPedia Phase 1 FastAPI service via Mangum',
-      code: lambda.Code.fromAsset(path.join(__dirname, '../../services/api'), {
+      code: lambda.Code.fromAsset(path.join(__dirname, '../../services'), {
         exclude: [
           '.venv',
-          '.venv/**',
+          '**/.venv',
+          '**/.venv/**',
+          'ingestion',
+          'ingestion/**',
           '__pycache__',
           '**/__pycache__',
           '.pytest_cache',
+          '**/.pytest_cache',
           '.ruff_cache',
+          '**/.ruff_cache',
           'tests',
+          '**/tests',
           '*.egg-info',
+          '**/*.egg-info',
+          '*.db',
+          '**/*.db',
         ],
         bundling: {
           image: cdk.DockerImage.fromRegistry(
@@ -323,14 +349,18 @@ export class InfraStack extends cdk.Stack {
             'bash',
             '-c',
             [
-              'pip install --no-cache-dir -r requirements-lambda.txt -t /asset-output',
-              'cp -r app /asset-output/',
+              'pip install --no-cache-dir -r api/requirements-lambda.txt -t /asset-output',
+              'mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator',
+              'cp api/app/*.py /asset-output/app/',
+              'cp tools/*.py /asset-output/tools/',
+              'cp orchestrator/*.py /asset-output/orchestrator/',
             ].join(' && '),
           ],
         },
       }),
       environment: {
         ENVIRONMENT: 'chat-dev',
+        ENABLE_DIAGNOSIS_CDS: 'false',
         BEDROCK_FAST_MODEL_ID: bedrockFastModelId,
         BEDROCK_ANSWER_MODEL_ID: bedrockAnswerModelId,
         BEDROCK_EMBEDDING_MODEL_ID: bedrockEmbeddingModelId,
