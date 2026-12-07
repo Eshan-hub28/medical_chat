@@ -2,15 +2,20 @@
 
 from typing import Annotated, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.auth import (
+    ApiJsonError,
+    CognitoGroupSync,
+    build_group_sync,
     get_current_doctor,
+    get_group_sync,
+    get_platform_admin,
     get_repository,
-    require_clinical_reviewer,
-    require_verified_doctor,
+    require_platform_admin,
 )
 from app.clinical_routes import build_default_orchestrator, create_clinical_router
 from app.config import Settings, get_settings
@@ -22,7 +27,12 @@ from app.models import (
     VerificationStatus,
     VerificationSubmissionRequest,
 )
-from app.repository import DoctorAuthRepository, build_repository
+from app.repository import (
+    AlreadyVerifiedError,
+    DoctorAuthRepository,
+    InvalidTransitionError,
+    build_repository,
+)
 
 
 class BedrockModelsConfig(BaseModel):
@@ -46,20 +56,11 @@ class HealthResponse(BaseModel):
     disclaimer: str
 
 
-class ClinicalAccessStatusResponse(BaseModel):
-    """Response payload for verified-only clinical workspace gate check."""
-
-    access: str = "granted"
-    sub: str
-    verification_status: str
-    specialty: str | None = None
-    annual_reverify_due: str | None = None
-
-
 def create_app(
     settings: Settings | None = None,
     repository: DoctorAuthRepository | None = None,
     orchestrator: Any = None,
+    group_sync: CognitoGroupSync | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -78,7 +79,12 @@ def create_app(
         telemetry={"tracing": False, "metrics": False, "logs": False},
     )
 
+    @application.exception_handler(ApiJsonError)
+    def _handle_api_json_error(_request: Request, exc: ApiJsonError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content=exc.payload)
+
     application.state.auth_repository = repository or build_repository(resolved_settings)
+    application.state.cognito_group_sync = group_sync or build_group_sync(resolved_settings)
     application.state.clinical_orchestrator = orchestrator or build_default_orchestrator(
         resolved_settings
     )
@@ -128,7 +134,7 @@ def create_app(
         doctor: Annotated[DoctorIdentity, Depends(get_current_doctor)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
     ) -> MeResponse:
-        profile = repo.get_profile(doctor.sub)
+        profile = repo.get_profile(doctor.sub, consistent_read=True)
         if profile is None:
             profile = DoctorProfile(
                 sub=doctor.sub,
@@ -155,77 +161,105 @@ def create_app(
         doctor: Annotated[DoctorIdentity, Depends(get_current_doctor)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
     ) -> DoctorProfile:
-        return repo.submit_verification(
-            sub=doctor.sub,
-            email=doctor.email,
-            full_name=payload.full_name,
-            nmc_registration_no=payload.nmc_registration_no,
-            state_medical_council=payload.state_medical_council,
-            specialty=payload.specialty,
-        )
+        try:
+            return repo.submit_verification(
+                sub=doctor.sub,
+                email=doctor.email,
+                full_name=payload.full_name,
+                nmc_registration_no=payload.nmc_registration_no,
+                state_medical_council=payload.state_medical_council,
+                specialty=payload.specialty,
+            )
+        except AlreadyVerifiedError as exc:
+            raise ApiJsonError(
+                status.HTTP_409_CONFLICT,
+                {"error": "already_verified"},
+            ) from exc
 
-    @application.get(
-        "/admin/doctors",
-        response_model=list[DoctorProfile],
+    admin_router = APIRouter(
+        prefix="/admin",
         tags=["admin"],
-        summary="List doctor credential verification requests (ClinicalReviewer only)",
+        dependencies=[Depends(require_platform_admin)],
+    )
+
+    @admin_router.get(
+        "/doctors",
+        response_model=list[DoctorProfile],
+        summary="List doctor credential verification requests (PlatformAdmin only)",
     )
     def list_doctor_verifications(
-        _reviewer: Annotated[DoctorIdentity, Depends(require_clinical_reviewer)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
         status_filter: Annotated[VerificationStatus | None, Query(alias="status")] = None,
     ) -> list[DoctorProfile]:
         return repo.list_profiles(status=status_filter)
 
-    @application.post(
-        "/admin/doctors/{target_sub}/decision",
+    @admin_router.post(
+        "/doctors/{target_sub}/decision",
         response_model=DoctorProfile,
-        tags=["admin"],
-        summary="Approve or reject a doctor credential request (ClinicalReviewer only)",
+        summary="Approve, reject, or revoke a doctor credential request (PlatformAdmin only)",
     )
     def decide_doctor_verification(
         target_sub: str,
         payload: VerificationDecisionRequest,
-        reviewer: Annotated[DoctorIdentity, Depends(require_clinical_reviewer)],
+        admin: Annotated[DoctorIdentity, Depends(get_platform_admin)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+        cognito_sync: Annotated[CognitoGroupSync, Depends(get_group_sync)],
     ) -> DoctorProfile:
-        if payload.decision == "REJECTED" and (
+        if target_sub == admin.sub:
+            raise ApiJsonError(
+                status.HTTP_403_FORBIDDEN,
+                {"error": "self_decision_forbidden"},
+            )
+        if payload.decision in {"REJECTED", "REVOKE"} and (
             payload.reason is None or not payload.reason.strip()
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Rejection reason is required when rejecting verification",
+                detail="Reason is required when rejecting or revoking verification",
             )
-        updated = repo.apply_decision(
-            target_sub=target_sub,
-            reviewer_sub=reviewer.sub,
-            decision=payload.decision,
-            reason=payload.reason.strip() if payload.reason else None,
-        )
+        try:
+            updated = repo.apply_decision(
+                target_sub=target_sub,
+                reviewer_sub=admin.sub,
+                decision=payload.decision,
+                reason=payload.reason.strip() if payload.reason else None,
+            )
+        except InvalidTransitionError as exc:
+            raise ApiJsonError(
+                status.HTTP_409_CONFLICT,
+                {"error": "invalid_transition"},
+            ) from exc
+
         if updated is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Doctor verification submission not found",
             )
+
+        try:
+            if payload.decision == "VERIFIED":
+                cognito_sync.add_verified_doctor(target_sub)
+            elif payload.decision == "REJECTED":
+                cognito_sync.remove_verified_doctor(target_sub, global_sign_out=False)
+            else:
+                cognito_sync.remove_verified_doctor(target_sub, global_sign_out=True)
+        except Exception as exc:
+            repo.record_auth_audit(
+                target_sub=target_sub,
+                event_type="VERIFICATION_GROUP_SYNC",
+                actor_sub=admin.sub,
+                old_status=updated.verification_status,
+                new_status=updated.verification_status,
+                result="group_sync_failed",
+            )
+            raise ApiJsonError(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                {"error": "group_sync_failed"},
+            ) from exc
+
         return updated
 
-    @application.get(
-        "/clinical/status",
-        response_model=ClinicalAccessStatusResponse,
-        tags=["clinical"],
-        summary="Verify doctor credential gate status (SR-11: verified doctors only)",
-    )
-    def clinical_access_status(
-        verified_profile: Annotated[DoctorProfile, Depends(require_verified_doctor)],
-    ) -> ClinicalAccessStatusResponse:
-        return ClinicalAccessStatusResponse(
-            access="granted",
-            sub=verified_profile.sub,
-            verification_status=verified_profile.verification_status,
-            specialty=verified_profile.specialty,
-            annual_reverify_due=verified_profile.annual_reverify_due,
-        )
-
+    application.include_router(admin_router)
     application.include_router(create_clinical_router())
 
     return application

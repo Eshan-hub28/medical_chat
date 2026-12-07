@@ -1,7 +1,8 @@
-"""Cognito JWT verification and doctor credential gate dependencies (SR-11)."""
+"""Cognito JWT verification, Cognito group sync, and SR-11 / PlatformAdmin dependencies."""
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from typing import Annotated, Any
 
@@ -17,13 +18,52 @@ from app.repository import DoctorAuthRepository
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
+class ApiJsonError(Exception):
+    """HTTP error carrying an exact top-level JSON payload (no `detail` wrapper)."""
+
+    def __init__(self, status_code: int, payload: dict[str, Any]) -> None:
+        super().__init__(str(payload))
+        self.status_code = status_code
+        self.payload = payload
+
+
 @lru_cache(maxsize=8)
 def _get_jwks_client(jwks_url: str) -> PyJWKClient:
     return PyJWKClient(jwks_url, cache_keys=True, lifespan=3600)
 
 
+def parse_cognito_groups(raw_groups: Any) -> list[str]:
+    """Parse `cognito:groups` from list, JSON array string, `[A B]` string, or empty."""
+    if not raw_groups:
+        return []
+    if isinstance(raw_groups, list):
+        return [str(g).strip() for g in raw_groups if str(g).strip()]
+    if isinstance(raw_groups, str):
+        text = raw_groups.strip()
+        if not text:
+            return []
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                loaded = json.loads(text)
+                if isinstance(loaded, list):
+                    return [str(g).strip() for g in loaded if str(g).strip()]
+            except ValueError:
+                pass
+            inner = text[1:-1].strip()
+        else:
+            inner = text
+        if not inner:
+            return []
+        tokens = [
+            tok.strip().strip("\"'")
+            for tok in inner.replace(",", " ").split()
+        ]
+        return [tok for tok in tokens if tok]
+    return []
+
+
 def decode_cognito_jwt(token: str, settings: Settings) -> dict[str, Any]:
-    """Verify and decode a Cognito JWT using the pool's JWKS endpoint."""
+    """Verify and decode a Cognito ID JWT using the pool's JWKS endpoint."""
     if not settings.cognito_user_pool_id or not settings.cognito_client_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -53,8 +93,7 @@ def decode_cognito_jwt(token: str, settings: Settings) -> dict[str, Any]:
             detail="Invalid or expired authentication token",
         ) from exc
 
-    token_use = claims.get("token_use")
-    if token_use not in ("id", "access"):
+    if claims.get("token_use") != "id":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token_use claim",
@@ -73,8 +112,7 @@ def claims_to_identity(claims: dict[str, Any]) -> DoctorIdentity:
 
     email = claims.get("email") or claims.get("cognito:username") or ""
     full_name = claims.get("name")
-    raw_groups = claims.get("cognito:groups") or []
-    groups = [str(g) for g in raw_groups] if isinstance(raw_groups, list) else []
+    groups = parse_cognito_groups(claims.get("cognito:groups"))
 
     return DoctorIdentity(
         sub=sub,
@@ -93,7 +131,7 @@ def get_current_doctor(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
     cfg: Annotated[Settings, Depends(get_settings)],
 ) -> DoctorIdentity:
-    """Extract and validate the authenticated doctor from Bearer JWT."""
+    """Extract and cryptographically verify the authenticated user from Bearer ID JWT."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -104,30 +142,127 @@ def get_current_doctor(
 
 
 def require_verified_doctor(
+    request: Request,
     doctor: Annotated[DoctorIdentity, Depends(get_current_doctor)],
     repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
 ) -> DoctorProfile:
-    """Enforce SR-11: block unverified/pending/rejected doctors from clinical tools."""
-    profile = repo.get_profile(doctor.sub)
+    """Router-level SR-11 + VerifiedDoctor group enforcement for all `/clinical/*` routes."""
+    try:
+        profile = repo.get_profile(doctor.sub, consistent_read=True)
+    except Exception as exc:
+        raise ApiJsonError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {"error": "profile_unavailable"},
+        ) from exc
+
     if profile is None or profile.verification_status != "VERIFIED":
         current_status = profile.verification_status if profile else "UNVERIFIED"
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                f"SR-11 scope guard: verified medical registration required "
-                f"(current status: {current_status})"
-            ),
+        raise ApiJsonError(
+            status.HTTP_403_FORBIDDEN,
+            {"error": "not_verified", "status": current_status},
+        )
+
+    if "VerifiedDoctor" not in doctor.groups:
+        raise ApiJsonError(
+            status.HTTP_403_FORBIDDEN,
+            {"error": "group_missing"},
+        )
+
+    request.state.verified_profile = profile
+    return profile
+
+
+def get_verified_profile(request: Request) -> DoctorProfile:
+    """Read the verified DoctorProfile attached by `require_verified_doctor`."""
+    profile = getattr(request.state, "verified_profile", None)
+    if profile is None:
+        raise ApiJsonError(
+            status.HTTP_403_FORBIDDEN,
+            {"error": "not_verified", "status": "UNVERIFIED"},
         )
     return profile
 
 
-def require_clinical_reviewer(
+def require_platform_admin(
+    request: Request,
     doctor: Annotated[DoctorIdentity, Depends(get_current_doctor)],
 ) -> DoctorIdentity:
-    """Restrict administrative verification decisions to ClinicalReviewer group."""
-    if "ClinicalReviewer" not in doctor.groups:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="ClinicalReviewer role required",
+    """Router-level PlatformAdmin Cognito group enforcement for all `/admin/*` routes."""
+    if "PlatformAdmin" not in doctor.groups:
+        raise ApiJsonError(
+            status.HTTP_403_FORBIDDEN,
+            {"error": "admin_group_required"},
         )
+    request.state.platform_admin = doctor
     return doctor
+
+
+def get_platform_admin(request: Request) -> DoctorIdentity:
+    """Read the PlatformAdmin DoctorIdentity attached by `require_platform_admin`."""
+    admin = getattr(request.state, "platform_admin", None)
+    if admin is None:
+        raise ApiJsonError(status.HTTP_403_FORBIDDEN, {"error": "admin_group_required"})
+    return admin
+
+
+class CognitoGroupSync:
+    """Least-privilege Cognito User Pool group sync + global sign-out for admin actions."""
+
+    def __init__(
+        self,
+        *,
+        user_pool_id: str,
+        region_name: str,
+        cognito_client: Any | None = None,
+    ) -> None:
+        self._user_pool_id = user_pool_id.strip()
+        self._region_name = region_name
+        self._client = cognito_client
+
+    def _get_client(self) -> Any | None:
+        if self._client is not None:
+            return self._client
+        if not self._user_pool_id:
+            return None
+        import boto3  # type: ignore[import-not-found, import-untyped]
+
+        self._client = boto3.client("cognito-idp", region_name=self._region_name)
+        return self._client
+
+    def add_verified_doctor(self, target_sub: str) -> None:
+        client = self._get_client()
+        if client is None:
+            return
+        client.admin_add_user_to_group(
+            UserPoolId=self._user_pool_id,
+            Username=target_sub,
+            GroupName="VerifiedDoctor",
+        )
+
+    def remove_verified_doctor(self, target_sub: str, *, global_sign_out: bool = False) -> None:
+        client = self._get_client()
+        if client is None:
+            return
+        client.admin_remove_user_from_group(
+            UserPoolId=self._user_pool_id,
+            Username=target_sub,
+            GroupName="VerifiedDoctor",
+        )
+        if global_sign_out:
+            client.admin_user_global_sign_out(
+                UserPoolId=self._user_pool_id,
+                Username=target_sub,
+            )
+
+
+def build_group_sync(settings: Settings) -> CognitoGroupSync:
+    """Create CognitoGroupSync from runtime settings."""
+    return CognitoGroupSync(
+        user_pool_id=settings.cognito_user_pool_id,
+        region_name=settings.aws_region,
+    )
+
+
+def get_group_sync(request: Request) -> CognitoGroupSync:
+    """Resolve CognitoGroupSync from FastAPI app state."""
+    return request.app.state.cognito_group_sync

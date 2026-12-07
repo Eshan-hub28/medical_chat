@@ -11,9 +11,9 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
-from app.auth import get_repository, require_verified_doctor
+from app.auth import get_repository, get_verified_profile, require_verified_doctor
 from app.config import Settings
 from app.models import DoctorProfile
 from app.repository import DoctorAuthRepository
@@ -68,17 +68,45 @@ def _kb_waking_response(exc: KnowledgeBaseWaking) -> JSONResponse:
     )
 
 
+class ClinicalAccessStatusResponse(BaseModel):
+    """Response payload for verified-only clinical workspace gate check."""
+
+    access: str = "granted"
+    sub: str
+    verification_status: str
+    specialty: str | None = None
+    annual_reverify_due: str | None = None
+
+
 def create_clinical_router() -> APIRouter:
-    router = APIRouter(prefix="/clinical", tags=["clinical"])
+    router = APIRouter(
+        prefix="/clinical",
+        tags=["clinical"],
+        dependencies=[Depends(require_verified_doctor)],
+    )
+
+    @router.get(
+        "/status",
+        response_model=ClinicalAccessStatusResponse,
+        summary="Verify doctor credential gate status (SR-11: verified doctors only)",
+    )
+    def clinical_access_status(
+        verified_profile: Annotated[DoctorProfile, Depends(get_verified_profile)],
+    ) -> ClinicalAccessStatusResponse:
+        return ClinicalAccessStatusResponse(
+            access="granted",
+            sub=verified_profile.sub,
+            verification_status=verified_profile.verification_status,
+            specialty=verified_profile.specialty,
+            annual_reverify_due=verified_profile.annual_reverify_due,
+        )
 
     @router.get(
         "/calculators",
         response_model=list[CalculatorInfo],
         summary="List all 14 deterministic P1 clinical calculators (verified doctors only)",
     )
-    def get_calculators(
-        _verified_profile: Annotated[DoctorProfile, Depends(require_verified_doctor)],
-    ) -> list[CalculatorInfo]:
+    def get_calculators() -> list[CalculatorInfo]:
         return list_calculators()
 
     @router.post(
@@ -89,7 +117,7 @@ def create_clinical_router() -> APIRouter:
     def execute_calculator(
         calculator_id: str,
         payload: Annotated[dict[str, Any], Body(...)],
-        verified_profile: Annotated[DoctorProfile, Depends(require_verified_doctor)],
+        verified_profile: Annotated[DoctorProfile, Depends(get_verified_profile)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
     ) -> CalculatorOutput:
         started = time.perf_counter()
@@ -124,7 +152,7 @@ def create_clinical_router() -> APIRouter:
     )
     def clinical_chat(
         payload: OrchestratorRequest,
-        verified_profile: Annotated[DoctorProfile, Depends(require_verified_doctor)],
+        verified_profile: Annotated[DoctorProfile, Depends(get_verified_profile)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
         orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> Any:

@@ -13,6 +13,28 @@ export function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
 }
 
+export function isLocalhostOrigin(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "[::1]"
+  );
+}
+
+function isLocalhostApiUrl(url: string): boolean {
+  const lower = url.trim().toLowerCase();
+  return (
+    lower.startsWith("http://localhost") ||
+    lower.startsWith("http://127.0.0.1") ||
+    lower.startsWith("http://[::1]")
+  );
+}
+
 interface RawConfigJson {
   apiUrl?: unknown;
   cognitoUserPoolId?: unknown;
@@ -29,58 +51,57 @@ export async function loadRuntimeConfig(): Promise<DocPediaRuntimeConfig> {
   const envRegion = process.env.NEXT_PUBLIC_AWS_REGION?.trim() ?? "";
 
   let jsonConfig: RawConfigJson | null = null;
-
-  const needsConfigJson =
-    !envApiUrl || !envPoolId || !envClientId || !envRegion;
-
-  if (needsConfigJson) {
-    try {
-      const response = await fetch("/config.json", {
-        method: "GET",
-        headers: { Accept: "application/json" },
-        cache: "no-store",
-      });
-      if (response.ok) {
-        jsonConfig = (await response.json()) as RawConfigJson;
-      }
-    } catch {
-      // /config.json is optional locally; fall back to env vars / defaults.
+  try {
+    const response = await fetch("/config.json", {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      cache: "no-store",
+    });
+    if (response.ok) {
+      jsonConfig = (await response.json()) as RawConfigJson;
     }
+  } catch {
+    // /config.json is optional locally; fall back below.
   }
 
-  const rawApiUrl =
-    envApiUrl ||
-    (typeof jsonConfig?.apiUrl === "string" ? jsonConfig.apiUrl.trim() : "") ||
-    DEFAULT_API_BASE_URL;
+  const runtimeApiUrl =
+    typeof jsonConfig?.apiUrl === "string" ? jsonConfig.apiUrl.trim() : "";
+  const localOrigin = isLocalhostOrigin();
+
+  let resolvedApiUrl = runtimeApiUrl;
+  if (!resolvedApiUrl && envApiUrl && (!isLocalhostApiUrl(envApiUrl) || localOrigin)) {
+    resolvedApiUrl = envApiUrl;
+  }
+  if (!resolvedApiUrl && localOrigin) {
+    resolvedApiUrl = DEFAULT_API_BASE_URL;
+  }
 
   const cognitoUserPoolId =
-    envPoolId ||
     (typeof jsonConfig?.cognitoUserPoolId === "string"
       ? jsonConfig.cognitoUserPoolId.trim()
-      : "");
+      : "") || envPoolId;
 
   const cognitoClientId =
-    envClientId ||
     (typeof jsonConfig?.cognitoClientId === "string"
       ? jsonConfig.cognitoClientId.trim()
-      : "");
+      : "") || envClientId;
 
   const awsRegion =
-    envRegion ||
     (typeof jsonConfig?.awsRegion === "string"
       ? jsonConfig.awsRegion.trim()
       : typeof jsonConfig?.region === "string"
         ? jsonConfig.region.trim()
         : "") ||
+    envRegion ||
     DEFAULT_AWS_REGION;
 
   const environment =
     (typeof jsonConfig?.environment === "string"
       ? jsonConfig.environment.trim()
-      : "") || "local";
+      : "") || (localOrigin ? "local" : "chat-dev");
 
   return {
-    apiUrl: normalizeBaseUrl(rawApiUrl),
+    apiUrl: resolvedApiUrl ? normalizeBaseUrl(resolvedApiUrl) : "",
     cognitoUserPoolId,
     cognitoClientId,
     awsRegion,

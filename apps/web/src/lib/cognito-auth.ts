@@ -442,7 +442,16 @@ export async function authorizedFetch(
     headers: buildHeaders(activeTokens.idToken),
   });
 
-  if (res.status === 401 && auth.cognitoConfig && activeTokens.refreshToken) {
+  const shouldRefreshForGroup =
+    res.status === 403 &&
+    Boolean(auth.cognitoConfig && activeTokens.refreshToken) &&
+    (await res
+      .clone()
+      .json()
+      .then((b: { error?: unknown } | null) => b?.error === "group_missing")
+      .catch(() => false));
+
+  if ((res.status === 401 || shouldRefreshForGroup) && auth.cognitoConfig && activeTokens.refreshToken) {
     try {
       const refreshed = await ensureFreshTokens(
         { ...auth, tokens: activeTokens },

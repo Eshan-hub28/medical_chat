@@ -65,7 +65,12 @@ def _seed_verified_doctor(
 ) -> tuple[TestClient, SqliteDoctorAuthRepository, str]:
     repo = SqliteDoctorAuthRepository(str(tmp_path / "clinical_test.db"))
     sub = "doc-verified-1" if verified else "doc-unverified-1"
-    identity = DoctorIdentity(sub=sub, email=f"{sub}@hospital.in", full_name="Dr. Priya Nair")
+    identity = DoctorIdentity(
+        sub=sub,
+        email=f"{sub}@hospital.in",
+        full_name="Dr. Priya Nair",
+        groups=["VerifiedDoctor"] if verified else [],
+    )
     if verified:
         repo.submit_verification(
             sub=sub,
@@ -304,7 +309,12 @@ def test_clinical_chat_returns_503_retry_after_20_when_knowledge_base_waking(
 
     repo = SqliteDoctorAuthRepository(str(tmp_path / "waking_test.db"))
     sub = "doc-verified-waking"
-    identity = DoctorIdentity(sub=sub, email=f"{sub}@hospital.in", full_name="Dr. Priya Nair")
+    identity = DoctorIdentity(
+        sub=sub,
+        email=f"{sub}@hospital.in",
+        full_name="Dr. Priya Nair",
+        groups=["VerifiedDoctor"],
+    )
     repo.submit_verification(
         sub=sub,
         email=identity.email,

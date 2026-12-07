@@ -3,122 +3,47 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import getpass
-import hashlib
-import hmac
 import json
 import os
-import struct
+import sys
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import boto3
 
-DEFAULT_PROFILE = "chat-dev"
-DEFAULT_REGION = "ap-south-1"
-DEFAULT_STACK_NAME = "DocPediaDevStack"
+_SCRIPTS_DEV_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DEV_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DEV_DIR))
+
+from cognito_login import (
+    DEFAULT_PROFILE,
+    DEFAULT_REGION,
+    DEFAULT_STACK_NAME,
+    CognitoLoginError,
+    extract_http_error_code,
+    http_json_request,
+    prompt_mfa_code,
+    resolve_dev_stack_outputs,
+    sign_in_cognito,
+)
+
 DEFAULT_RETRY_AFTER_S = 20
 
 
-def compute_totp(secret_b32: str, *, timestamp: float | None = None, step_s: int = 30) -> str:
-    """Compute a 6-digit RFC 6238 TOTP code from a Base32 shared secret."""
-    cleaned = "".join(secret_b32.strip().upper().split())
-    padding = "=" * ((8 - len(cleaned) % 8) % 8)
-    key = base64.b32decode(cleaned + padding, casefold=True)
-    counter = int((time.time() if timestamp is None else timestamp) // step_s)
-    msg = struct.pack(">Q", counter)
-    digest = hmac.new(key, msg, hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    code_int = (struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF) % 1_000_000
-    return f"{code_int:06d}"
+class ClinicalHttpError(RuntimeError):
+    """Raised when /clinical/chat returns an unexpected HTTP status."""
+
+    def __init__(self, status_code: int, error_code: str) -> None:
+        self.status_code = status_code
+        self.error_code = error_code
+        super().__init__(f"HTTP {status_code}: {error_code}")
 
 
-def resolve_dev_stack_outputs(
-    cfn_client: Any,
-    *,
-    stack_name: str = DEFAULT_STACK_NAME,
-) -> tuple[str, str]:
-    """Return (http_api_url, cognito_client_id) from DocPediaDevStack CloudFormation outputs."""
-    resp = cfn_client.describe_stacks(StackName=stack_name)
-    stacks = resp.get("Stacks") or []
-    if not stacks:
-        raise RuntimeError(f"CloudFormation stack '{stack_name}' not found")
-    outputs = {
-        o["OutputKey"]: o["OutputValue"]
-        for o in stacks[0].get("Outputs", [])
-        if "OutputKey" in o and "OutputValue" in o
-    }
-    api_url = outputs.get("HttpApiUrl")
-    client_id = outputs.get("CognitoClientId")
-    if not api_url or not client_id:
-        raise RuntimeError(
-            f"Stack '{stack_name}' missing HttpApiUrl or CognitoClientId outputs"
-        )
-    return str(api_url).rstrip("/"), str(client_id)
-
-
-def sign_in_cognito(
-    cognito_client: Any,
-    *,
-    client_id: str,
-    email: str,
-    password: str,
-    mfa_code_provider: Callable[[], str],
-) -> str:
-    """Authenticate via USER_PASSWORD_AUTH + SOFTWARE_TOKEN_MFA and return IdToken."""
-    auth_resp = cognito_client.initiate_auth(
-        ClientId=client_id,
-        AuthFlow="USER_PASSWORD_AUTH",
-        AuthParameters={"USERNAME": email, "PASSWORD": password},
-    )
-    challenge = auth_resp.get("ChallengeName")
-    if challenge == "SOFTWARE_TOKEN_MFA":
-        code = mfa_code_provider().strip()
-        if not code:
-            raise RuntimeError("Empty SOFTWARE_TOKEN_MFA code")
-        auth_resp = cognito_client.respond_to_auth_challenge(
-            ClientId=client_id,
-            ChallengeName="SOFTWARE_TOKEN_MFA",
-            Session=auth_resp["Session"],
-            ChallengeResponses={
-                "USERNAME": email,
-                "SOFTWARE_TOKEN_MFA_CODE": code,
-            },
-        )
-    elif challenge:
-        raise RuntimeError(f"Unsupported Cognito challenge: {challenge}")
-
-    result = auth_resp.get("AuthenticationResult") or {}
-    id_token = result.get("IdToken")
-    if not id_token:
-        raise RuntimeError("Cognito authentication succeeded without an IdToken")
-    return str(id_token)
-
-
-def _post_json(url: str, payload: dict[str, Any], token: str) -> tuple[int, dict[str, str], str]:
-    body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            headers = {k.lower(): v for k, v in resp.headers.items()}
-            return int(resp.status), headers, resp.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        err_body = exc.read().decode("utf-8", errors="replace") if exc.fp else ""
-        return int(exc.code), headers, err_body
+def _default_post_json(url: str, payload: dict[str, Any], token: str) -> tuple[int, dict[str, str], str]:
+    return http_json_request(method="POST", url=url, token=token, payload=payload)
 
 
 def _parse_retry_after(headers: dict[str, str], raw_body: str) -> int:
@@ -140,26 +65,34 @@ def ask_clinical(
     id_token: str,
     question: str,
     specialty: str | None = None,
-    post_fn: Callable[[str, dict[str, Any], str], tuple[int, dict[str, str], str]] = _post_json,
+    expect_status: int | None = None,
+    post_fn: Callable[[str, dict[str, Any], str], tuple[int, dict[str, str], str]] = (
+        _default_post_json
+    ),
     sleep_fn: Callable[[float], Any] = time.sleep,
-) -> dict[str, Any]:
-    """Call /clinical/chat with one automatic 503 retry after retry_after_s."""
+) -> tuple[int, dict[str, Any] | None, str]:
+    """Call /clinical/chat with optional 503 retry, returning `(status, body_dict, error_code)`."""
     endpoint = f"{api_url.rstrip('/')}/clinical/chat"
     payload: dict[str, Any] = {"query": question, "stream": False}
     if specialty:
         payload["specialty"] = specialty
 
     status_code, headers, raw_body = post_fn(endpoint, payload, id_token)
-    if status_code == 503:
+    if status_code == 503 and expect_status != 503:
         delay = _parse_retry_after(headers, raw_body)
-        print(f"Knowledge base waking (503); retrying once in {delay}s...", flush=True)
         sleep_fn(delay)
         status_code, headers, raw_body = post_fn(endpoint, payload, id_token)
 
-    if status_code != 200:
-        raise RuntimeError(f"/clinical/chat returned HTTP {status_code}: {raw_body}")
+    parsed: dict[str, Any] | None = None
+    try:
+        obj = json.loads(raw_body)
+        if isinstance(obj, dict):
+            parsed = obj
+    except ValueError:
+        parsed = None
 
-    return dict(json.loads(raw_body))
+    err_code = "" if status_code == 200 else extract_http_error_code(raw_body)
+    return status_code, parsed, err_code
 
 
 def _format_summary(response: dict[str, Any]) -> str:
@@ -197,6 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--password", default=os.getenv("DOCPEDIA_PASSWORD"))
     parser.add_argument("--totp-secret", default=os.getenv("DOCPEDIA_TOTP_SECRET"))
     parser.add_argument("--mfa-code", default=os.getenv("DOCPEDIA_MFA_CODE"))
+    parser.add_argument("--expect", type=int, default=None, help="Expected HTTP status code")
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
     parser.add_argument("--region", default=DEFAULT_REGION)
     parser.add_argument("--stack-name", default=DEFAULT_STACK_NAME)
@@ -211,32 +145,50 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not password:
         parser.error("--password (or DOCPEDIA_PASSWORD) is required")
 
-    def _mfa_provider() -> str:
-        if args.mfa_code:
-            return str(args.mfa_code)
-        if args.totp_secret:
-            return compute_totp(str(args.totp_secret))
-        return getpass.getpass("6-digit TOTP MFA code: ")
-
     session = boto3.Session(profile_name=args.profile, region_name=args.region)
     cfn_client = session.client("cloudformation")
     cognito_client = session.client("cognito-idp")
 
     api_url, client_id = resolve_dev_stack_outputs(cfn_client, stack_name=args.stack_name)
-    id_token = sign_in_cognito(
-        cognito_client,
-        client_id=client_id,
-        email=email,
-        password=password,
-        mfa_code_provider=_mfa_provider,
-    )
-    response = ask_clinical(
+
+    try:
+        id_token = sign_in_cognito(
+            cognito_client,
+            client_id=client_id,
+            email=email,
+            password=password,
+            mfa_code_provider=lambda: prompt_mfa_code(
+                totp_secret=args.totp_secret,
+                mfa_code=args.mfa_code,
+            ),
+        )
+    except CognitoLoginError as exc:
+        print(f"LOGIN FAILED: {exc.code}")
+        return 2
+
+    status_code, body_dict, err_code = ask_clinical(
         api_url=api_url,
         id_token=id_token,
         question=str(args.question),
         specialty=args.specialty,
+        expect_status=args.expect,
     )
-    print(_format_summary(response))
+
+    if args.expect is not None:
+        if status_code == args.expect:
+            if status_code == 200 and body_dict is not None:
+                print(_format_summary(body_dict))
+            else:
+                print(f"HTTP {status_code}: {err_code or 'ok'}")
+            return 0
+        print(f"HTTP {status_code}: {err_code or 'unexpected_status'}")
+        return 1
+
+    if status_code != 200 or body_dict is None:
+        print(f"HTTP {status_code}: {err_code or 'http_error'}")
+        return 1
+
+    print(_format_summary(body_dict))
     return 0
 
 

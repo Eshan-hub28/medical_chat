@@ -51,13 +51,35 @@ function jsonContentHeaders(): Record<string, string> {
   return { "Content-Type": "application/json" };
 }
 
+async function formatHttpError(res: Response, fallbackPrefix: string): Promise<string> {
+  const errBody = await res.json().catch(() => null);
+  if (res.status === 403 && errBody?.error === "group_missing") {
+    return "Your approval is recorded. Please sign out and sign in again.";
+  }
+  if (res.status === 403 && errBody?.error === "not_verified") {
+    const st = typeof errBody.status === "string" ? errBody.status : "UNVERIFIED";
+    return `Clinical tools require VERIFIED status (current: ${st}).`;
+  }
+  if (errBody && typeof errBody.detail === "string") {
+    return errBody.detail;
+  }
+  if (errBody && Array.isArray(errBody.detail)) {
+    return errBody.detail
+      .map((item: { msg?: string; loc?: unknown[] }) =>
+        `${Array.isArray(item.loc) ? item.loc.join(".") : "field"}: ${item.msg ?? "invalid"}`
+      )
+      .join("; ");
+  }
+  return `${fallbackPrefix} (${res.status})`;
+}
+
 export async function fetchCalculators(
   apiUrl: string,
   auth: ApiAuth
 ): Promise<CalculatorInfo[]> {
   const res = await authorizedFetch(`${apiUrl}/clinical/calculators`, {}, auth);
   if (!res.ok) {
-    throw new Error(`Failed to load calculators (${res.status})`);
+    throw new Error(await formatHttpError(res, "Failed to load calculators"));
   }
   return (await res.json()) as CalculatorInfo[];
 }
@@ -78,12 +100,7 @@ export async function executeCalculator(
     auth
   );
   if (!res.ok) {
-    const errBody = await res.json().catch(() => null);
-    const detail =
-      errBody && typeof errBody.detail === "string"
-        ? errBody.detail
-        : `Calculation failed (${res.status})`;
-    throw new Error(detail);
+    throw new Error(await formatHttpError(res, "Calculation failed"));
   }
   return (await res.json()) as CalculatorOutput;
 }
@@ -231,7 +248,7 @@ export async function streamClinicalChat(params: {
       params.auth
     );
     if (!fallbackRes.ok) {
-      throw new Error(`Clinical chat request failed (${fallbackRes.status})`);
+      throw new Error(await formatHttpError(fallbackRes, "Clinical chat request failed"));
     }
     const payload = (await fallbackRes.json()) as OrchestratorResponse;
     applyJsonResponse(payload, params.callbacks);
@@ -254,18 +271,7 @@ export async function streamClinicalChat(params: {
   }
 
   if (!res.ok) {
-    const errBody = await res.json().catch(() => null);
-    let detail = `Clinical chat failed (${res.status})`;
-    if (errBody && typeof errBody.detail === "string") {
-      detail = errBody.detail;
-    } else if (errBody && Array.isArray(errBody.detail)) {
-      detail = errBody.detail
-        .map((item: { msg?: string; loc?: unknown[] }) =>
-          `${Array.isArray(item.loc) ? item.loc.join(".") : "field"}: ${item.msg ?? "invalid"}`
-        )
-        .join("; ");
-    }
-    throw new Error(detail);
+    throw new Error(await formatHttpError(res, "Clinical chat failed"));
   }
 
   const contentType = res.headers.get("content-type") ?? "";

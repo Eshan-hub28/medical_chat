@@ -1,4 +1,4 @@
-"""Offline unit tests for scripts/dev/ask_clinical.py."""
+"""Offline unit tests for scripts/dev/cognito_login.py, ask_clinical.py, and admin_verify.py."""
 
 from __future__ import annotations
 
@@ -11,8 +11,10 @@ _SCRIPTS_DEV_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DEV_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DEV_DIR))
 
-from ask_clinical import (
-    ask_clinical,
+import ask_clinical as ask_mod
+from admin_verify import run_admin_command
+from cognito_login import (
+    CognitoLoginError,
     compute_totp,
     resolve_dev_stack_outputs,
     sign_in_cognito,
@@ -20,7 +22,6 @@ from ask_clinical import (
 
 
 def test_compute_totp_rfc6238_vector() -> None:
-    # RFC 6238 SHA-1 test seed "12345678901234567890" -> base32 GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
     secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
     assert compute_totp(secret, timestamp=59) == "287082"
 
@@ -90,18 +91,209 @@ def test_resolve_outputs_cognito_mfa_and_503_retry(capsys: Any) -> None:
             ),
         )
 
-    result = ask_clinical(
+    status_code, result, err_code = ask_mod.ask_clinical(
         api_url=api_url,
         id_token=token,
         question="First-line metformin dose",
         post_fn=_fake_post,
         sleep_fn=sleeps.append,
     )
+    assert status_code == 200
+    assert err_code == ""
     assert len(calls) == 2
     assert sleeps == [20]
-    assert result["answer"] == "Give metformin 500 mg [c1]."
+    assert result is not None and result["answer"] == "Give metformin 500 mg [c1]."
 
     out = capsys.readouterr().out
     assert "super-secret-password" not in out
     assert "id-token-never-log" not in out
     assert "287082" not in out
+
+
+def test_ask_clinical_exit_codes_and_expect_flag(monkeypatch: Any, capsys: Any) -> None:
+    class _FakeSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def client(self, name: str) -> Any:
+            if name == "cloudformation":
+                return _Cfn()
+            return _CognitoFail()
+
+    class _Cfn:
+        def describe_stacks(self, StackName: str) -> dict[str, Any]:
+            return {
+                "Stacks": [
+                    {
+                        "Outputs": [
+                            {"OutputKey": "HttpApiUrl", "OutputValue": "https://api.example.com"},
+                            {"OutputKey": "CognitoClientId", "OutputValue": "client-123"},
+                        ]
+                    }
+                ]
+            }
+
+    class _CognitoFail:
+        def initiate_auth(self, **_kwargs: Any) -> dict[str, Any]:
+            err = RuntimeError("bad creds")
+            err.response = {"Error": {"Code": "NotAuthorizedException"}}  # type: ignore[attr-defined]
+            raise err
+
+    monkeypatch.setattr(ask_mod.boto3, "Session", _FakeSession)
+    exit_login = ask_mod.main(
+        [
+            "--question",
+            "Metformin dosing",
+            "--email",
+            "doc@hospital.in",
+            "--password",
+            "wrong",
+            "--mfa-code",
+            "123456",
+        ]
+    )
+    assert exit_login == 2
+    assert capsys.readouterr().out.strip() == "LOGIN FAILED: NotAuthorizedException"
+
+    # Now test HTTP 403 error formatting + --expect 403
+    monkeypatch.setattr(ask_mod, "sign_in_cognito", lambda *a, **k: "id-tok-secret")
+    monkeypatch.setattr(
+        ask_mod,
+        "ask_clinical",
+        lambda **_k: (403, {"error": "group_missing"}, "group_missing"),
+    )
+    exit_unexpected = ask_mod.main(
+        [
+            "--question",
+            "Metformin dosing",
+            "--email",
+            "doc@hospital.in",
+            "--password",
+            "pw",
+        ]
+    )
+    assert exit_unexpected == 1
+    assert capsys.readouterr().out.strip() == "HTTP 403: group_missing"
+
+    exit_expected = ask_mod.main(
+        [
+            "--question",
+            "Metformin dosing",
+            "--email",
+            "doc@hospital.in",
+            "--password",
+            "pw",
+            "--expect",
+            "403",
+        ]
+    )
+    assert exit_expected == 0
+    out = capsys.readouterr().out
+    assert out.strip() == "HTTP 403: group_missing"
+    assert "id-tok-secret" not in out
+
+
+def test_cognito_login_error_on_challenge_failure() -> None:
+    class _FakeCognito:
+        def initiate_auth(self, **_k: Any) -> dict[str, Any]:
+            return {"ChallengeName": "SOFTWARE_TOKEN_MFA", "Session": "s"}
+
+        def respond_to_auth_challenge(self, **_k: Any) -> dict[str, Any]:
+            err = RuntimeError("bad code")
+            err.response = {"Error": {"Code": "CodeMismatchException"}}  # type: ignore[attr-defined]
+            raise err
+
+    try:
+        sign_in_cognito(
+            _FakeCognito(),
+            client_id="c",
+            email="e",
+            password="p",
+            mfa_code_provider=lambda: "000000",
+        )
+        raise AssertionError("Expected CognitoLoginError")
+    except CognitoLoginError as exc:
+        assert exc.code == "CodeMismatchException"
+
+
+def test_admin_verify_subcommands_resolve_email_and_post_decision() -> None:
+    seen_calls: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def _fake_request(
+        *,
+        method: str,
+        url: str,
+        token: str,
+        payload: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, str], str]:
+        assert token == "admin-token-never-log"
+        seen_calls.append((method, url, payload))
+        if method == "GET" and "status=PENDING" in url:
+            return (
+                200,
+                {},
+                json.dumps(
+                    [
+                        {
+                            "sub": "doc-sub-1",
+                            "email": "dr.asha@hospital.in",
+                            "verification_status": "PENDING",
+                            "nmc_registration_no": "KMC-1001",
+                            "specialty": "Cardiology",
+                        }
+                    ]
+                ),
+            )
+        if method == "GET":
+            return (
+                200,
+                {},
+                json.dumps(
+                    [
+                        {
+                            "sub": "doc-sub-1",
+                            "email": "dr.asha@hospital.in",
+                            "verification_status": "PENDING",
+                        }
+                    ]
+                ),
+            )
+        assert payload is not None
+        new_status = "VERIFIED" if payload["decision"] == "VERIFIED" else "REJECTED"
+        return (
+            200,
+            {},
+            json.dumps(
+                {
+                    "sub": "doc-sub-1",
+                    "email": "dr.asha@hospital.in",
+                    "verification_status": new_status,
+                }
+            ),
+        )
+
+    ec_list, lines_list = run_admin_command(
+        command="list-pending",
+        api_url="https://api.example.com",
+        id_token="admin-token-never-log",
+        request_fn=_fake_request,
+    )
+    assert ec_list == 0
+    assert len(lines_list) == 1 and "dr.asha@hospital.in" in lines_list[0]
+
+    for cmd, expected_decision, expected_status in (
+        ("approve", "VERIFIED", "VERIFIED"),
+        ("reject", "REJECTED", "REJECTED"),
+        ("revoke", "REVOKE", "REJECTED"),
+    ):
+        ec, lines = run_admin_command(
+            command=cmd,
+            api_url="https://api.example.com",
+            id_token="admin-token-never-log",
+            target_email="dr.asha@hospital.in",
+            reason="audit_check",
+            request_fn=_fake_request,
+        )
+        assert ec == 0
+        assert len(lines) == 1 and f"-> {expected_status}" in lines[0]
+        assert seen_calls[-1][2] == {"decision": expected_decision, "reason": "audit_check"}

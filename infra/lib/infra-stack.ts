@@ -213,6 +213,20 @@ export class InfraStack extends cdk.Stack {
       precedence: 1,
     });
 
+    new cognito.UserPoolGroup(this, 'VerifiedDoctorGroup', {
+      userPool,
+      groupName: 'VerifiedDoctor',
+      description: 'Verified doctors authorized to access /clinical endpoints',
+      precedence: 2,
+    });
+
+    new cognito.UserPoolGroup(this, 'PlatformAdminGroup', {
+      userPool,
+      groupName: 'PlatformAdmin',
+      description: 'Platform administrators authorized to approve, reject, or revoke doctors',
+      precedence: 0,
+    });
+
     const userPoolClient = userPool.addClient('WebSpaClient', {
       userPoolClientName: 'docpedia-web-spa-dev',
       generateSecret: false,
@@ -315,6 +329,18 @@ export class InfraStack extends cdk.Stack {
           'arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
           `arn:aws:bedrock:ap-south-1::foundation-model/${bedrockEmbeddingModelId}`,
         ],
+      }),
+    );
+
+    apiLambdaRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [
+          'cognito-idp:AdminAddUserToGroup',
+          'cognito-idp:AdminRemoveUserFromGroup',
+          'cognito-idp:AdminUserGlobalSignOut',
+        ],
+        resources: [userPool.userPoolArn],
       }),
     );
 

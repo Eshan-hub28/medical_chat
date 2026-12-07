@@ -130,15 +130,15 @@ describe("DocPedia Clinical Workspace Status Page", () => {
     );
   });
 
-  it("prefers NEXT_PUBLIC_API_URL over /config.json", async () => {
-    process.env.NEXT_PUBLIC_API_URL = "https://override.docpedia.example/";
+  it("prefers runtime /config.json over build-time NEXT_PUBLIC_API_URL and restricts localhost fallback to localhost origins", async () => {
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
 
     const fetchMock = vi.fn().mockImplementation((url: string) => {
       if (url === "/config.json") {
         return Promise.resolve({
           ok: true,
           json: async () => ({
-            apiUrl: "https://config-ignored.docpedia.example",
+            apiUrl: "https://config-cloud.docpedia.example/",
           }),
         });
       }
@@ -169,11 +169,11 @@ describe("DocPedia Clinical Workspace Status Page", () => {
     });
 
     expect(fetchMock).not.toHaveBeenCalledWith(
-      "https://config-ignored.docpedia.example/health",
+      "http://localhost:8000/health",
       expect.anything()
     );
     expect(fetchMock).toHaveBeenCalledWith(
-      "https://override.docpedia.example/health",
+      "https://config-cloud.docpedia.example/health",
       expect.objectContaining({ method: "GET" })
     );
   });
@@ -194,5 +194,40 @@ describe("DocPedia Clinical Workspace Status Page", () => {
     });
 
     expect(screen.getByText(/connection refused/i)).toBeInTheDocument();
+  });
+
+  it("does not fall back to localhost:8000 when served from a non-localhost domain", async () => {
+    process.env.NEXT_PUBLIC_API_URL = "http://localhost:8000";
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "d123456.cloudfront.net" },
+    });
+
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url === "/config.json") {
+        return Promise.resolve({ ok: false, status: 404 });
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      render(<HomePage />);
+      await waitFor(() => {
+        expect(
+          screen.getByText(/api endpoint is not configured in \/config\.json/i)
+        ).toBeInTheDocument();
+      });
+      expect(fetchMock).not.toHaveBeenCalledWith(
+        "http://localhost:8000/health",
+        expect.anything()
+      );
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
   });
 });

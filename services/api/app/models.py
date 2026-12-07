@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 VerificationStatus = Literal["UNVERIFIED", "PENDING", "VERIFIED", "REJECTED"]
+AdminDecision = Literal["VERIFIED", "REJECTED", "REVOKE"]
 
 _NMC_REG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/\-\s]{2,30}[A-Za-z0-9]$")
 
@@ -80,22 +81,21 @@ class VerificationSubmissionRequest(BaseModel):
 class VerificationDecisionRequest(BaseModel):
     """Request payload for POST /admin/doctors/{sub}/decision."""
 
-    decision: Literal["VERIFIED", "REJECTED"]
-    reason: str | None = Field(default=None, max_length=500)
+    decision: AdminDecision
+    reason: str | None = Field(default=None, max_length=300)
 
 
 class AuthAuditEvent(BaseModel):
-    """Immutable audit entry for verification and review actions."""
+    """Immutable audit entry for verification and review actions (no PII / free text)."""
 
     sub: str
     event_sk: str
-    event_type: Literal[
-        "VERIFICATION_SUBMITTED",
-        "VERIFICATION_APPROVED",
-        "VERIFICATION_REJECTED",
-    ]
+    event_type: str
     actor_sub: str
-    verification_status: VerificationStatus
+    old_status: str | None = None
+    new_status: str | None = None
+    verification_status: VerificationStatus | None = None
+    result: str = "success"
     state_medical_council: str | None = None
     reason: str | None = None
     created_at: str

@@ -640,7 +640,7 @@ export function AuthWorkspace({
   };
 
   const verificationStatus = me?.profile.verification_status ?? null;
-  const isClinicalReviewer = Boolean(me?.groups.includes("ClinicalReviewer"));
+  const isClinicalReviewer = Boolean(me?.groups.includes("PlatformAdmin"));
 
   const handleSelectModule = (
     mod: ClinicalModule,

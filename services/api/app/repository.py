@@ -9,7 +9,21 @@ from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from app.config import Settings
-from app.models import AuthAuditEvent, ClinicalAuditEvent, DoctorProfile, VerificationStatus
+from app.models import (
+    AdminDecision,
+    AuthAuditEvent,
+    ClinicalAuditEvent,
+    DoctorProfile,
+    VerificationStatus,
+)
+
+
+class AlreadyVerifiedError(RuntimeError):
+    """Raised when a VERIFIED doctor attempts to re-submit /me/verification."""
+
+
+class InvalidTransitionError(RuntimeError):
+    """Raised when an admin decision violates the verification state machine."""
 
 
 def _utc_now() -> datetime:
@@ -20,10 +34,36 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat()
 
 
+def _format_decision_reason(decision: AdminDecision, reason: str | None) -> str | None:
+    cleaned = reason.strip() if reason else ""
+    if decision == "REVOKE":
+        return f"revoked: {cleaned}"[:300]
+    return cleaned[:300] if cleaned else None
+
+
+def _row_or_item_to_audit(d: dict[str, Any]) -> AuthAuditEvent:
+    new_status = d.get("new_status") or d.get("verification_status")
+    return AuthAuditEvent(
+        sub=str(d["sub"]),
+        event_sk=str(d["event_sk"]),
+        event_type=str(d["event_type"]),
+        actor_sub=str(d["actor_sub"]),
+        old_status=str(d["old_status"]) if d.get("old_status") is not None else None,
+        new_status=str(new_status) if new_status is not None else None,
+        verification_status=d.get("verification_status") or new_status,
+        result=str(d.get("result") or "success"),
+        state_medical_council=d.get("state_medical_council"),
+        reason=d.get("reason"),
+        created_at=str(d["created_at"]),
+    )
+
+
 class DoctorAuthRepository(Protocol):
     """Persistence contract for doctor profiles and auth audit logs."""
 
-    def get_profile(self, sub: str) -> DoctorProfile | None: ...
+    def get_profile(
+        self, sub: str, *, consistent_read: bool = False
+    ) -> DoctorProfile | None: ...
 
     def list_profiles(
         self, status: VerificationStatus | None = None
@@ -45,9 +85,20 @@ class DoctorAuthRepository(Protocol):
         *,
         target_sub: str,
         reviewer_sub: str,
-        decision: VerificationStatus,
+        decision: AdminDecision,
         reason: str | None,
     ) -> DoctorProfile | None: ...
+
+    def record_auth_audit(
+        self,
+        *,
+        target_sub: str,
+        event_type: str,
+        actor_sub: str,
+        old_status: str | None,
+        new_status: str,
+        result: str,
+    ) -> AuthAuditEvent: ...
 
     def list_audit_events(self, sub: str) -> list[AuthAuditEvent]: ...
 
@@ -100,7 +151,10 @@ class SqliteDoctorAuthRepository:
                     event_sk TEXT NOT NULL,
                     event_type TEXT NOT NULL,
                     actor_sub TEXT NOT NULL,
-                    verification_status TEXT NOT NULL,
+                    old_status TEXT,
+                    new_status TEXT,
+                    verification_status TEXT,
+                    result TEXT NOT NULL DEFAULT 'success',
                     state_medical_council TEXT,
                     reason TEXT,
                     created_at TEXT NOT NULL,
@@ -108,6 +162,15 @@ class SqliteDoctorAuthRepository:
                 )
                 """
             )
+            for col_def in (
+                "old_status TEXT",
+                "new_status TEXT",
+                "result TEXT NOT NULL DEFAULT 'success'",
+            ):
+                try:
+                    self._conn.execute(f"ALTER TABLE auth_audit ADD COLUMN {col_def}")
+                except sqlite3.OperationalError:
+                    pass
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS clinical_audit (
@@ -125,7 +188,10 @@ class SqliteDoctorAuthRepository:
                 """
             )
 
-    def get_profile(self, sub: str) -> DoctorProfile | None:
+    def get_profile(
+        self, sub: str, *, consistent_read: bool = False
+    ) -> DoctorProfile | None:
+        _ = consistent_read
         row = self._conn.execute(
             "SELECT * FROM doctor_profiles WHERE sub = ?", (sub,)
         ).fetchone()
@@ -158,68 +224,94 @@ class SqliteDoctorAuthRepository:
         state_medical_council: str,
         specialty: str,
     ) -> DoctorProfile:
-        now = _utc_now()
-        now_iso = _iso(now)
-        profile = DoctorProfile(
-            sub=sub,
-            email=email,
-            full_name=full_name,
-            nmc_registration_no=nmc_registration_no,
-            state_medical_council=state_medical_council,
-            specialty=specialty,
-            verification_status="PENDING",
-            verified_at=None,
-            annual_reverify_due=None,
-            decision_reason=None,
-            reviewed_by=None,
-            updated_at=now_iso,
-        )
-        event = AuthAuditEvent(
-            sub=sub,
-            event_sk=f"{now_iso}#{uuid4().hex[:8]}",
-            event_type="VERIFICATION_SUBMITTED",
-            actor_sub=sub,
-            verification_status="PENDING",
-            state_medical_council=state_medical_council,
-            reason=None,
-            created_at=now_iso,
-        )
+        now_iso = _iso(_utc_now())
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO doctor_profiles (
-                    sub, email, full_name, nmc_registration_no,
-                    state_medical_council, specialty, verification_status,
-                    verified_at, annual_reverify_due, decision_reason,
-                    reviewed_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(sub) DO UPDATE SET
-                    email = excluded.email,
-                    full_name = excluded.full_name,
-                    nmc_registration_no = excluded.nmc_registration_no,
-                    state_medical_council = excluded.state_medical_council,
-                    specialty = excluded.specialty,
-                    verification_status = excluded.verification_status,
-                    verified_at = NULL,
-                    annual_reverify_due = NULL,
-                    decision_reason = NULL,
-                    reviewed_by = NULL,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    profile.sub,
-                    profile.email,
-                    profile.full_name,
-                    profile.nmc_registration_no,
-                    profile.state_medical_council,
-                    profile.specialty,
-                    profile.verification_status,
-                    profile.verified_at,
-                    profile.annual_reverify_due,
-                    profile.decision_reason,
-                    profile.reviewed_by,
-                    profile.updated_at,
-                ),
+            existing = self.get_profile(sub)
+            if existing is not None and existing.verification_status == "VERIFIED":
+                raise AlreadyVerifiedError("Doctor account is already verified")
+
+            old_status = existing.verification_status if existing else "UNVERIFIED"
+            profile = DoctorProfile(
+                sub=sub,
+                email=email,
+                full_name=full_name,
+                nmc_registration_no=nmc_registration_no,
+                state_medical_council=state_medical_council,
+                specialty=specialty,
+                verification_status="PENDING",
+                verified_at=None,
+                annual_reverify_due=None,
+                decision_reason=None,
+                reviewed_by=None,
+                updated_at=now_iso,
+            )
+
+            if existing is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO doctor_profiles (
+                        sub, email, full_name, nmc_registration_no,
+                        state_medical_council, specialty, verification_status,
+                        verified_at, annual_reverify_due, decision_reason,
+                        reviewed_by, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        profile.sub,
+                        profile.email,
+                        profile.full_name,
+                        profile.nmc_registration_no,
+                        profile.state_medical_council,
+                        profile.specialty,
+                        profile.verification_status,
+                        profile.verified_at,
+                        profile.annual_reverify_due,
+                        profile.decision_reason,
+                        profile.reviewed_by,
+                        profile.updated_at,
+                    ),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE doctor_profiles
+                    SET email = ?,
+                        full_name = ?,
+                        nmc_registration_no = ?,
+                        state_medical_council = ?,
+                        specialty = ?,
+                        verification_status = 'PENDING',
+                        verified_at = NULL,
+                        annual_reverify_due = NULL,
+                        decision_reason = NULL,
+                        reviewed_by = NULL,
+                        updated_at = ?
+                    WHERE sub = ?
+                      AND verification_status IN ('UNVERIFIED', 'REJECTED', 'PENDING')
+                    """,
+                    (
+                        profile.email,
+                        profile.full_name,
+                        profile.nmc_registration_no,
+                        profile.state_medical_council,
+                        profile.specialty,
+                        profile.updated_at,
+                        sub,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    raise AlreadyVerifiedError("Doctor account is already verified")
+
+            event = AuthAuditEvent(
+                sub=sub,
+                event_sk=f"{now_iso}#{uuid4().hex[:8]}",
+                event_type="VERIFICATION_SUBMITTED",
+                actor_sub=sub,
+                old_status=old_status,
+                new_status="PENDING",
+                verification_status="PENDING",
+                result="success",
+                created_at=now_iso,
             )
             self._insert_audit(event)
         return profile
@@ -229,44 +321,37 @@ class SqliteDoctorAuthRepository:
         *,
         target_sub: str,
         reviewer_sub: str,
-        decision: VerificationStatus,
+        decision: AdminDecision,
         reason: str | None,
     ) -> DoctorProfile | None:
-        existing = self.get_profile(target_sub)
-        if existing is None:
-            return None
-
-        now = _utc_now()
-        now_iso = _iso(now)
-        verified_at = now_iso if decision == "VERIFIED" else None
-        annual_due = _iso(now + timedelta(days=365)) if decision == "VERIFIED" else None
-
-        updated = existing.model_copy(
-            update={
-                "verification_status": decision,
-                "verified_at": verified_at,
-                "annual_reverify_due": annual_due,
-                "decision_reason": reason,
-                "reviewed_by": reviewer_sub,
-                "updated_at": now_iso,
-            }
-        )
-        event = AuthAuditEvent(
-            sub=target_sub,
-            event_sk=f"{now_iso}#{uuid4().hex[:8]}",
-            event_type=(
-                "VERIFICATION_APPROVED"
-                if decision == "VERIFIED"
-                else "VERIFICATION_REJECTED"
-            ),
-            actor_sub=reviewer_sub,
-            verification_status=decision,
-            state_medical_council=existing.state_medical_council,
-            reason=reason,
-            created_at=now_iso,
-        )
         with self._conn:
-            self._conn.execute(
+            existing = self.get_profile(target_sub)
+            if existing is None:
+                return None
+
+            if decision == "VERIFIED" and existing.verification_status == "VERIFIED":
+                return existing
+
+            if decision in {"VERIFIED", "REJECTED"}:
+                expected_status: VerificationStatus = "PENDING"
+            elif decision == "REVOKE":
+                expected_status = "VERIFIED"
+            else:
+                raise InvalidTransitionError(f"Unsupported decision: {decision}")
+
+            if existing.verification_status != expected_status:
+                raise InvalidTransitionError(
+                    f"Cannot apply {decision} from status {existing.verification_status}"
+                )
+
+            now = _utc_now()
+            now_iso = _iso(now)
+            new_status: VerificationStatus = "VERIFIED" if decision == "VERIFIED" else "REJECTED"
+            verified_at = now_iso if decision == "VERIFIED" else None
+            annual_due = _iso(now + timedelta(days=365)) if decision == "VERIFIED" else None
+            formatted_reason = _format_decision_reason(decision, reason)
+
+            cur = self._conn.execute(
                 """
                 UPDATE doctor_profiles
                 SET verification_status = ?,
@@ -275,27 +360,84 @@ class SqliteDoctorAuthRepository:
                     decision_reason = ?,
                     reviewed_by = ?,
                     updated_at = ?
-                WHERE sub = ?
+                WHERE sub = ? AND verification_status = ?
                 """,
                 (
-                    updated.verification_status,
-                    updated.verified_at,
-                    updated.annual_reverify_due,
-                    updated.decision_reason,
-                    updated.reviewed_by,
-                    updated.updated_at,
+                    new_status,
+                    verified_at,
+                    annual_due,
+                    formatted_reason,
+                    reviewer_sub,
+                    now_iso,
                     target_sub,
+                    expected_status,
                 ),
             )
+            if cur.rowcount == 0:
+                raise InvalidTransitionError("Concurrent verification status change")
+
+            event_type = (
+                "VERIFICATION_APPROVED"
+                if decision == "VERIFIED"
+                else "VERIFICATION_REVOKED"
+                if decision == "REVOKE"
+                else "VERIFICATION_REJECTED"
+            )
+            event = AuthAuditEvent(
+                sub=target_sub,
+                event_sk=f"{now_iso}#{uuid4().hex[:8]}",
+                event_type=event_type,
+                actor_sub=reviewer_sub,
+                old_status=expected_status,
+                new_status=new_status,
+                verification_status=new_status,
+                result="success",
+                created_at=now_iso,
+            )
             self._insert_audit(event)
-        return updated
+
+            return existing.model_copy(
+                update={
+                    "verification_status": new_status,
+                    "verified_at": verified_at,
+                    "annual_reverify_due": annual_due,
+                    "decision_reason": formatted_reason,
+                    "reviewed_by": reviewer_sub,
+                    "updated_at": now_iso,
+                }
+            )
+
+    def record_auth_audit(
+        self,
+        *,
+        target_sub: str,
+        event_type: str,
+        actor_sub: str,
+        old_status: str | None,
+        new_status: str,
+        result: str,
+    ) -> AuthAuditEvent:
+        now_iso = _iso(_utc_now())
+        event = AuthAuditEvent(
+            sub=target_sub,
+            event_sk=f"{now_iso}#{uuid4().hex[:8]}",
+            event_type=event_type,
+            actor_sub=actor_sub,
+            old_status=old_status,
+            new_status=new_status,
+            result=result,
+            created_at=now_iso,
+        )
+        with self._conn:
+            self._insert_audit(event)
+        return event
 
     def list_audit_events(self, sub: str) -> list[AuthAuditEvent]:
         rows = self._conn.execute(
             "SELECT * FROM auth_audit WHERE sub = ? ORDER BY event_sk ASC",
             (sub,),
         ).fetchall()
-        return [AuthAuditEvent(**dict(r)) for r in rows]
+        return [_row_or_item_to_audit(dict(r)) for r in rows]
 
     def record_clinical_audit(
         self,
@@ -369,7 +511,7 @@ class SqliteDoctorAuthRepository:
             """
             INSERT INTO auth_audit (
                 sub, event_sk, event_type, actor_sub,
-                verification_status, state_medical_council, reason, created_at
+                old_status, new_status, result, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -377,12 +519,23 @@ class SqliteDoctorAuthRepository:
                 event.event_sk,
                 event.event_type,
                 event.actor_sub,
-                event.verification_status,
-                event.state_medical_council,
-                event.reason,
+                event.old_status,
+                event.new_status,
+                event.result,
                 event.created_at,
             ),
         )
+
+
+def _is_conditional_check_failed(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = str(response.get("Error", {}).get("Code", ""))
+        if code == "ConditionalCheckFailedException":
+            return True
+    return "ConditionalCheckFailedException" in type(exc).__name__ or (
+        "ConditionalCheckFailedException" in str(exc)
+    )
 
 
 class DynamoDoctorAuthRepository:
@@ -394,15 +547,22 @@ class DynamoDoctorAuthRepository:
         profiles_table_name: str,
         audit_table_name: str,
         region_name: str,
+        ddb_resource: Any | None = None,
     ) -> None:
-        import boto3  # type: ignore[import-not-found, import-untyped]  # Lambda runtime
+        if ddb_resource is None:
+            import boto3  # type: ignore[import-not-found, import-untyped]
 
-        ddb: Any = boto3.resource("dynamodb", region_name=region_name)
-        self._profiles_table = ddb.Table(profiles_table_name)
-        self._audit_table = ddb.Table(audit_table_name)
+            ddb_resource = boto3.resource("dynamodb", region_name=region_name)
+        self._profiles_table = ddb_resource.Table(profiles_table_name)
+        self._audit_table = ddb_resource.Table(audit_table_name)
 
-    def get_profile(self, sub: str) -> DoctorProfile | None:
-        resp = self._profiles_table.get_item(Key={"sub": sub})
+    def get_profile(
+        self, sub: str, *, consistent_read: bool = False
+    ) -> DoctorProfile | None:
+        resp = self._profiles_table.get_item(
+            Key={"sub": sub},
+            ConsistentRead=consistent_read,
+        )
         item = resp.get("Item")
         if not item:
             return None
@@ -438,6 +598,11 @@ class DynamoDoctorAuthRepository:
         state_medical_council: str,
         specialty: str,
     ) -> DoctorProfile:
+        existing = self.get_profile(sub, consistent_read=True)
+        if existing is not None and existing.verification_status == "VERIFIED":
+            raise AlreadyVerifiedError("Doctor account is already verified")
+
+        old_status = existing.verification_status if existing else "UNVERIFIED"
         now_iso = _iso(_utc_now())
         profile = DoctorProfile(
             sub=sub,
@@ -453,16 +618,33 @@ class DynamoDoctorAuthRepository:
             reviewed_by=None,
             updated_at=now_iso,
         )
-        self._profiles_table.put_item(Item=profile.model_dump())
+        try:
+            self._profiles_table.put_item(
+                Item=profile.model_dump(),
+                ConditionExpression=(
+                    "attribute_not_exists(#s) OR verification_status IN (:u, :r, :p)"
+                ),
+                ExpressionAttributeNames={"#s": "sub"},
+                ExpressionAttributeValues={
+                    ":u": "UNVERIFIED",
+                    ":r": "REJECTED",
+                    ":p": "PENDING",
+                },
+            )
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                raise AlreadyVerifiedError("Doctor account is already verified") from exc
+            raise
+
         self._write_audit(
             AuthAuditEvent(
                 sub=sub,
                 event_sk=f"{now_iso}#{uuid4().hex[:8]}",
                 event_type="VERIFICATION_SUBMITTED",
                 actor_sub=sub,
-                verification_status="PENDING",
-                state_medical_council=state_medical_council,
-                reason=None,
+                old_status=old_status,
+                new_status="PENDING",
+                result="success",
                 created_at=now_iso,
             )
         )
@@ -473,46 +655,115 @@ class DynamoDoctorAuthRepository:
         *,
         target_sub: str,
         reviewer_sub: str,
-        decision: VerificationStatus,
+        decision: AdminDecision,
         reason: str | None,
     ) -> DoctorProfile | None:
-        existing = self.get_profile(target_sub)
+        existing = self.get_profile(target_sub, consistent_read=True)
         if existing is None:
             return None
 
+        if decision == "VERIFIED" and existing.verification_status == "VERIFIED":
+            return existing
+
+        if decision in {"VERIFIED", "REJECTED"}:
+            expected_status: VerificationStatus = "PENDING"
+        elif decision == "REVOKE":
+            expected_status = "VERIFIED"
+        else:
+            raise InvalidTransitionError(f"Unsupported decision: {decision}")
+
+        if existing.verification_status != expected_status:
+            raise InvalidTransitionError(
+                f"Cannot apply {decision} from status {existing.verification_status}"
+            )
+
         now = _utc_now()
         now_iso = _iso(now)
+        new_status: VerificationStatus = "VERIFIED" if decision == "VERIFIED" else "REJECTED"
         verified_at = now_iso if decision == "VERIFIED" else None
         annual_due = _iso(now + timedelta(days=365)) if decision == "VERIFIED" else None
+        formatted_reason = _format_decision_reason(decision, reason)
 
-        updated = existing.model_copy(
-            update={
-                "verification_status": decision,
-                "verified_at": verified_at,
-                "annual_reverify_due": annual_due,
-                "decision_reason": reason,
-                "reviewed_by": reviewer_sub,
-                "updated_at": now_iso,
-            }
+        try:
+            self._profiles_table.update_item(
+                Key={"sub": target_sub},
+                UpdateExpression=(
+                    "SET verification_status = :new_status, "
+                    "verified_at = :verified_at, "
+                    "annual_reverify_due = :annual_due, "
+                    "decision_reason = :reason, "
+                    "reviewed_by = :reviewed_by, "
+                    "updated_at = :updated_at"
+                ),
+                ConditionExpression="verification_status = :expected_status",
+                ExpressionAttributeValues={
+                    ":new_status": new_status,
+                    ":verified_at": verified_at,
+                    ":annual_due": annual_due,
+                    ":reason": formatted_reason,
+                    ":reviewed_by": reviewer_sub,
+                    ":updated_at": now_iso,
+                    ":expected_status": expected_status,
+                },
+            )
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                raise InvalidTransitionError("Concurrent verification status change") from exc
+            raise
+
+        event_type = (
+            "VERIFICATION_APPROVED"
+            if decision == "VERIFIED"
+            else "VERIFICATION_REVOKED"
+            if decision == "REVOKE"
+            else "VERIFICATION_REJECTED"
         )
-        self._profiles_table.put_item(Item=updated.model_dump())
         self._write_audit(
             AuthAuditEvent(
                 sub=target_sub,
                 event_sk=f"{now_iso}#{uuid4().hex[:8]}",
-                event_type=(
-                    "VERIFICATION_APPROVED"
-                    if decision == "VERIFIED"
-                    else "VERIFICATION_REJECTED"
-                ),
+                event_type=event_type,
                 actor_sub=reviewer_sub,
-                verification_status=decision,
-                state_medical_council=existing.state_medical_council,
-                reason=reason,
+                old_status=expected_status,
+                new_status=new_status,
+                result="success",
                 created_at=now_iso,
             )
         )
-        return updated
+        return existing.model_copy(
+            update={
+                "verification_status": new_status,
+                "verified_at": verified_at,
+                "annual_reverify_due": annual_due,
+                "decision_reason": formatted_reason,
+                "reviewed_by": reviewer_sub,
+                "updated_at": now_iso,
+            }
+        )
+
+    def record_auth_audit(
+        self,
+        *,
+        target_sub: str,
+        event_type: str,
+        actor_sub: str,
+        old_status: str | None,
+        new_status: str,
+        result: str,
+    ) -> AuthAuditEvent:
+        now_iso = _iso(_utc_now())
+        event = AuthAuditEvent(
+            sub=target_sub,
+            event_sk=f"{now_iso}#{uuid4().hex[:8]}",
+            event_type=event_type,
+            actor_sub=actor_sub,
+            old_status=old_status,
+            new_status=new_status,
+            result=result,
+            created_at=now_iso,
+        )
+        self._write_audit(event)
+        return event
 
     def list_audit_events(self, sub: str) -> list[AuthAuditEvent]:
         resp = self._audit_table.query(
@@ -520,10 +771,9 @@ class DynamoDoctorAuthRepository:
             ExpressionAttributeValues={":s": sub},
         )
         return [
-            AuthAuditEvent(**item)
+            _row_or_item_to_audit(item)
             for item in resp.get("Items", [])
-            if item.get("event_type")
-            in {"VERIFICATION_SUBMITTED", "VERIFICATION_APPROVED", "VERIFICATION_REJECTED"}
+            if item.get("event_type") not in {"CLINICAL_QUERY", "CALCULATOR_EXECUTION"}
         ]
 
     def record_clinical_audit(
@@ -563,7 +813,17 @@ class DynamoDoctorAuthRepository:
         ]
 
     def _write_audit(self, event: AuthAuditEvent) -> None:
-        self._audit_table.put_item(Item=event.model_dump())
+        item = {
+            "sub": event.sub,
+            "event_sk": event.event_sk,
+            "event_type": event.event_type,
+            "actor_sub": event.actor_sub,
+            "old_status": event.old_status or "NONE",
+            "new_status": event.new_status,
+            "result": event.result,
+            "created_at": event.created_at,
+        }
+        self._audit_table.put_item(Item=item)
 
 
 def build_repository(settings: Settings) -> DoctorAuthRepository:

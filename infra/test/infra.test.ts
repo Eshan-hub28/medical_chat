@@ -98,7 +98,25 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
 
     template.hasResourceProperties('AWS::Cognito::UserPoolGroup', {
       GroupName: 'ClinicalReviewer',
+      Precedence: 1,
     });
+
+    template.hasResourceProperties('AWS::Cognito::UserPoolGroup', {
+      GroupName: 'VerifiedDoctor',
+      Precedence: 2,
+    });
+
+    template.hasResourceProperties('AWS::Cognito::UserPoolGroup', {
+      GroupName: 'PlatformAdmin',
+      Precedence: 0,
+    });
+
+    const groupResources = template.findResources('AWS::Cognito::UserPoolGroup');
+    const reviewerLogicalIds = Object.entries(groupResources)
+      .filter(([, resource]) => resource.Properties?.GroupName === 'ClinicalReviewer')
+      .map(([logicalId]) => logicalId);
+    expect(reviewerLogicalIds).toHaveLength(1);
+    expect(reviewerLogicalIds[0]).toMatch(/^ClinicalReviewerGroup/);
 
     template.hasResourceProperties('AWS::Cognito::UserPoolClient', {
       GenerateSecret: false,
@@ -190,6 +208,26 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
               'arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
               'arn:aws:bedrock:ap-south-1::foundation-model/amazon.titan-embed-text-v2:0',
             ],
+          }),
+        ]),
+      },
+    });
+  });
+
+  test('grants ApiHandlerRole least-privilege Cognito group sync permissions without wildcards', () => {
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Effect: 'Allow',
+            Action: [
+              'cognito-idp:AdminAddUserToGroup',
+              'cognito-idp:AdminRemoveUserFromGroup',
+              'cognito-idp:AdminUserGlobalSignOut',
+            ],
+            Resource: {
+              'Fn::GetAtt': [Match.stringLikeRegexp('^DoctorUserPool'), 'Arn'],
+            },
           }),
         ]),
       },

@@ -48,7 +48,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     vi.restoreAllMocks();
   });
 
-  it("renders ClinicalReviewer queue and approves a pending doctor registration", async () => {
+  it("renders PlatformAdmin queue and approves a pending doctor registration", async () => {
     cognitoAuth.saveStoredSession(TEST_SESSION);
     let decisionPayload: Record<string, unknown> | null = null;
     let pendingList = [
@@ -85,7 +85,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
             json: async () => ({
               sub: "rev-001",
               email: "reviewer@docpedia.in",
-              groups: ["ClinicalReviewer"],
+              groups: ["PlatformAdmin"],
               profile: {
                 sub: "rev-001",
                 email: "reviewer@docpedia.in",
@@ -671,5 +671,111 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     });
     expect(parsed.session_history[1].role).toBe("assistant");
     expect(parsed.session_history[1].content.length).toBe(3900);
+  });
+
+  it("hides admin queue from ClinicalReviewer-only users", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "https://api-dev.docpedia.example",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "chat-dev",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "rev-only",
+              email: "clinical.reviewer@docpedia.in",
+              groups: ["ClinicalReviewer"],
+              profile: {
+                sub: "rev-only",
+                email: "clinical.reviewer@docpedia.in",
+                verification_status: "UNVERIFIED",
+              },
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(
+        screen.getByText("clinical.reviewer@docpedia.in")
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole("button", { name: /reviewer queue/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it("refreshes Cognito session once on 403 group_missing and shows sign-out guidance if still 403", async () => {
+    const refreshSpy = vi
+      .spyOn(CognitoIdentityProviderClient.prototype, "send")
+      .mockResolvedValue({
+        AuthenticationResult: {
+          IdToken: "refreshed-id-token",
+          AccessToken: "refreshed-access-token",
+          ExpiresIn: 900,
+        },
+      } as never);
+
+    const onTokensRefreshed = vi.fn();
+    let callCount = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(() => {
+        callCount += 1;
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: "group_missing" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          })
+        );
+      })
+    );
+
+    await expect(
+      streamClinicalChat({
+        apiUrl: "https://api-dev.docpedia.example",
+        auth: {
+          cognitoConfig: { region: "ap-south-1", clientId: "client-123" },
+          tokens: {
+            ...TEST_SESSION,
+            refreshToken: "refresh-token-1",
+          },
+          onTokensRefreshed,
+        },
+        query: "Metformin dose in mild CKD",
+        specialty: "General / Internal Medicine",
+        sessionHistory: [],
+        patientContext: {
+          age: "",
+          sex: "",
+          weight_kg: "",
+          pregnancy: false,
+          allergies: "",
+          egfr: "",
+          current_meds: "",
+        },
+        callbacks: {},
+      })
+    ).rejects.toThrow("Your approval is recorded. Please sign out and sign in again.");
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(onTokensRefreshed).toHaveBeenCalledTimes(1);
+    expect(callCount).toBe(2);
   });
 });
