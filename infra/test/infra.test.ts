@@ -109,12 +109,21 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
           Headers: [
             'Content-Type',
             'Accept',
-            'x-amz-content-sha256',
             'X-DocPedia-Id-Token',
           ],
         },
       },
     });
+
+    const originRequestPolicies = template.findResources('AWS::CloudFront::OriginRequestPolicy');
+    for (const resource of Object.values(originRequestPolicies)) {
+      const headers: string[] =
+        (resource as { Properties?: { OriginRequestPolicyConfig?: { HeadersConfig?: { Headers?: string[] } } } })
+          .Properties?.OriginRequestPolicyConfig?.HeadersConfig?.Headers ?? [];
+      for (const header of headers) {
+        expect(header.toLowerCase().startsWith('x-amz-')).toBe(false);
+      }
+    }
   });
 
   test('configures Cognito User Pool with mandatory TOTP MFA, 15m tokens, and ClinicalReviewer group', () => {

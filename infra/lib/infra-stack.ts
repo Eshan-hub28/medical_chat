@@ -567,9 +567,10 @@ export class InfraStack extends cdk.Stack {
         cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
         queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.none(),
         headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
+          // Do not list x-amz-* headers (CloudFront rejects x-amz-* in OriginRequestPolicy;
+          // OAC consumes the viewer's x-amz-content-sha256 directly when SigV4-signing).
           'Content-Type',
           'Accept',
-          'x-amz-content-sha256',
           'X-DocPedia-Id-Token',
         ),
       },
