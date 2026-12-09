@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+UUID_V4_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
 
 ADVISORY_DISCLAIMER = (
     "DocPedia provides cited clinical reference information for verified clinicians only. "
@@ -25,6 +31,8 @@ class CitationMetadata(BaseModel):
     needs_freshness_review: bool = False
     is_expired: bool = False
     text: str
+    license: str = ""
+    commercial_use: bool | None = None
     topic_key: str | None = None
     direction: str | None = None
     region: str | None = None
@@ -75,8 +83,19 @@ class ChatTurn(BaseModel):
 class OrchestratorRequest(BaseModel):
     query: str = Field(min_length=1, max_length=4000)
     specialty: str | None = None
+    conv_id: str | None = None
     session_history: list[ChatTurn] = Field(default_factory=list, max_length=20)
     stream: bool = True
+
+    @field_validator("conv_id")
+    @classmethod
+    def _validate_conv_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not UUID_V4_RE.match(cleaned):
+            raise ValueError("conv_id must be a valid UUID v4")
+        return cleaned.lower()
 
 
 class OrchestratorResponse(BaseModel):
@@ -90,4 +109,6 @@ class OrchestratorResponse(BaseModel):
     index_version: str = "pgvector-v1"
     latency_ms: int = 0
     fallback_used: bool = False
+    conv_id: str | None = None
+    history_saved: bool = False
     disclaimer: str = ADVISORY_DISCLAIMER

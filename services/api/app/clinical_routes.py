@@ -8,6 +8,7 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -15,6 +16,8 @@ from pydantic import BaseModel, ValidationError
 
 from app.auth import get_repository, get_verified_profile, require_verified_doctor
 from app.config import Settings
+from app.history_routes import get_history_store
+from app.history_store import ChatHistoryStore, persist_completed_turn
 from app.models import DoctorProfile
 from app.repository import DoctorAuthRepository
 
@@ -154,21 +157,43 @@ def create_clinical_router() -> APIRouter:
         payload: OrchestratorRequest,
         verified_profile: Annotated[DoctorProfile, Depends(get_verified_profile)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+        history_store: Annotated[ChatHistoryStore, Depends(get_history_store)],
         orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> Any:
+        conv_id = payload.conv_id or str(uuid4())
         if not payload.stream:
             try:
                 response = orchestrator.run(payload)
             except KnowledgeBaseWaking as exc:
                 return _kb_waking_response(exc)
+            flag_types = [f.flag_type for f in response.honesty_flags]
             repo.record_clinical_audit(
                 sub=verified_profile.sub,
                 event_type="CLINICAL_QUERY",
                 index_version=response.index_version,
                 cited_chunk_ids=response.cited_chunk_ids,
-                honesty_flags=[f.flag_type for f in response.honesty_flags],
+                honesty_flags=flag_types,
                 latency_ms=response.latency_ms,
             )
+            history_saved = persist_completed_turn(
+                history_store,
+                sub=verified_profile.sub,
+                conv_id=conv_id,
+                question_text=payload.query,
+                answer_text=response.answer,
+                specialty=payload.specialty or "General / Internal Medicine",
+                citations=response.citations,
+                cited_chunk_ids=response.cited_chunk_ids,
+                honesty_flag_codes=flag_types,
+                red_flag_category=(
+                    response.red_flag.category if response.red_flag.detected else None
+                ),
+                index_version=response.index_version,
+                truncated=False,
+                fallback_used=response.fallback_used,
+            )
+            response.conv_id = conv_id
+            response.history_saved = history_saved
             return response
 
         stream_iter = iter(orchestrator.stream_chat(payload))
@@ -182,23 +207,54 @@ def create_clinical_router() -> APIRouter:
             return _kb_waking_response(exc)
 
         def _event_stream() -> Iterator[str]:
+            gated_tokens: list[str] = []
+            red_flag_category: str | None = None
+            citations_meta: list[Any] = []
+
             def _handle(item: dict[str, Any]) -> str:
+                nonlocal red_flag_category, citations_meta
                 event_name = item["event"]
                 data = item["data"]
-                if event_name == "done":
+                if event_name == "red_flag" and isinstance(data, dict):
+                    red_flag_category = data.get("category")
+                elif event_name == "token" and isinstance(data, dict):
+                    chunk_text = data.get("text")
+                    if isinstance(chunk_text, str):
+                        gated_tokens.append(chunk_text)
+                elif event_name == "citations" and isinstance(data, list):
+                    citations_meta = data
+                elif event_name == "done" and isinstance(data, dict):
                     flag_types = [
                         str(f.get("flag_type", ""))
                         for f in data.get("honesty_flags", [])
                         if isinstance(f, dict) and f.get("flag_type")
                     ]
+                    cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
+                    index_version = str(data.get("index_version", "unknown"))
                     repo.record_clinical_audit(
                         sub=verified_profile.sub,
                         event_type="CLINICAL_QUERY",
-                        index_version=str(data.get("index_version", "unknown")),
-                        cited_chunk_ids=[str(cid) for cid in data.get("cited_chunk_ids", [])],
+                        index_version=index_version,
+                        cited_chunk_ids=cited_chunk_ids,
                         honesty_flags=flag_types,
                         latency_ms=int(data.get("latency_ms", 0)),
                     )
+                    history_saved = persist_completed_turn(
+                        history_store,
+                        sub=verified_profile.sub,
+                        conv_id=conv_id,
+                        question_text=payload.query,
+                        answer_text="".join(gated_tokens),
+                        specialty=payload.specialty or "General / Internal Medicine",
+                        citations=citations_meta,
+                        cited_chunk_ids=cited_chunk_ids,
+                        honesty_flag_codes=flag_types,
+                        red_flag_category=red_flag_category,
+                        index_version=index_version,
+                        truncated=bool(data.get("truncated", False)),
+                        fallback_used=bool(data.get("fallback_used", False)),
+                    )
+                    data = {**data, "conv_id": conv_id, "history_saved": history_saved}
                 return _format_sse(event_name, data)
 
             for item in buffered_events:

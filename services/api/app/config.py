@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     cognito_client_id: str = Field(default="", alias="COGNITO_CLIENT_ID")
     doctor_profiles_table: str = Field(default="", alias="DOCTOR_PROFILES_TABLE")
     auth_audit_table: str = Field(default="", alias="AUTH_AUDIT_TABLE")
+    chat_history_table: str = Field(default="", alias="CHAT_HISTORY_TABLE")
     local_auth_db_path: str = Field(
         default_factory=_default_local_auth_db_path,
         alias="LOCAL_AUTH_DB_PATH",

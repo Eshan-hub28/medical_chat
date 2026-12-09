@@ -1,5 +1,6 @@
 "use client";
 
+import { useState } from "react";
 import {
   Calculator,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Stethoscope,
+  Trash2,
   UserCheck,
 } from "lucide-react";
 
@@ -49,6 +51,13 @@ interface WorkspaceShellProps {
   activeModule?: ClinicalModule;
   drugSafetyMode?: boolean;
   onSelectModule?: (mod: ClinicalModule, options?: { drugSafety?: boolean }) => void;
+  onSelectConversation?: (convId: string) => void;
+  onDeleteConversation?: (convId: string) => void;
+  onDeleteAllHistory?: () => void;
+  onLoadOlderHistory?: () => void;
+  hasMoreHistory?: boolean;
+  historyLoadingMore?: boolean;
+  historyError?: string | null;
   onSignOut?: () => void;
   idleWarningSecondsLeft?: number | null;
   onExtendSession?: () => void;
@@ -99,6 +108,13 @@ export function WorkspaceShell({
   activeModule = "chat",
   drugSafetyMode = false,
   onSelectModule,
+  onSelectConversation,
+  onDeleteConversation,
+  onDeleteAllHistory,
+  onLoadOlderHistory,
+  hasMoreHistory = false,
+  historyLoadingMore = false,
+  historyError = null,
   onSignOut,
   idleWarningSecondsLeft = null,
   onExtendSession,
@@ -108,12 +124,17 @@ export function WorkspaceShell({
     ? statusBadgeMeta(verificationStatus)
     : null;
 
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [confirmDeleteConvId, setConfirmDeleteConvId] = useState<string | null>(null);
+
   const specialty = useClinicalStore((s) => s.specialty);
   const setSpecialty = useClinicalStore((s) => s.setSpecialty);
   const conversations = useClinicalStore((s) => s.conversations);
   const activeConversationId = useClinicalStore((s) => s.activeConversationId);
   const createConversation = useClinicalStore((s) => s.createConversation);
   const selectConversation = useClinicalStore((s) => s.selectConversation);
+  const removeConversation = useClinicalStore((s) => s.removeConversation);
+  const clearAllConversations = useClinicalStore((s) => s.clearAllConversations);
 
   const clinicalModules: Array<{
     id: ClinicalModule;
@@ -384,30 +405,157 @@ export function WorkspaceShell({
                 >
                   {conversations.map((conv) => {
                     const selected = conv.id === activeConversationId;
+                    const countLabel =
+                      conv.messages.length > 0
+                        ? `${conv.messages.length} msgs`
+                        : `${conv.turnCount ?? 0} turns`;
+                    const isConfirming = confirmDeleteConvId === conv.id;
                     return (
-                      <li key={conv.id}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            selectConversation(conv.id);
-                            onSelectModule?.("chat", { drugSafety: false });
-                          }}
-                          aria-current={selected ? "true" : undefined}
-                          className={`flex w-full flex-col rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
-                            selected
-                              ? "border-primary bg-primary/10 font-semibold text-foreground"
-                              : "border-transparent bg-muted/40 text-foreground hover:bg-accent"
-                          }`}
-                        >
-                          <span className="truncate">{conv.title}</span>
-                          <span className="mt-0.5 text-[10px] text-muted-foreground">
-                            {conv.specialty} · {conv.messages.length} msgs
-                          </span>
-                        </button>
+                      <li key={conv.id} className="flex flex-col gap-1">
+                        <div className="flex items-stretch gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteConvId(null);
+                              if (onSelectConversation) {
+                                onSelectConversation(conv.id);
+                              } else {
+                                selectConversation(conv.id);
+                              }
+                              onSelectModule?.("chat", { drugSafety: false });
+                            }}
+                            aria-current={selected ? "true" : undefined}
+                            className={`flex min-w-0 flex-1 flex-col rounded-md border px-2.5 py-2 text-left text-xs transition-colors ${
+                              selected
+                                ? "border-primary bg-primary/10 font-semibold text-foreground"
+                                : "border-transparent bg-muted/40 text-foreground hover:bg-accent"
+                            }`}
+                          >
+                            <span className="truncate">{conv.title}</span>
+                            <span className="mt-0.5 text-[10px] text-muted-foreground">
+                              {conv.specialty} · {countLabel}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete conversation ${conv.title}`}
+                            onClick={() =>
+                              setConfirmDeleteConvId((cur) =>
+                                cur === conv.id ? null : conv.id
+                              )
+                            }
+                            className="inline-flex shrink-0 items-center justify-center rounded-md border border-transparent px-2 text-muted-foreground hover:border-border hover:bg-destructive/10 hover:text-destructive focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          >
+                            <Trash2 className="size-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+
+                        {isConfirming ? (
+                          <div className="flex flex-col gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs">
+                            <span className="font-medium text-destructive">
+                              Delete this conversation?
+                            </span>
+                            <div className="flex gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="border-destructive text-destructive hover:bg-destructive/10"
+                                onClick={() => {
+                                  setConfirmDeleteConvId(null);
+                                  if (onDeleteConversation) {
+                                    onDeleteConversation(conv.id);
+                                  } else {
+                                    removeConversation(conv.id);
+                                  }
+                                }}
+                              >
+                                Confirm Delete
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => setConfirmDeleteConvId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          </div>
+                        ) : null}
                       </li>
                     );
                   })}
                 </ul>
+
+                {hasMoreHistory && onLoadOlderHistory ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={historyLoadingMore}
+                    onClick={onLoadOlderHistory}
+                    className="w-full"
+                  >
+                    {historyLoadingMore ? "Loading older..." : "Load older"}
+                  </Button>
+                ) : null}
+
+                {historyError ? (
+                  <p
+                    role="alert"
+                    className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs font-medium text-destructive"
+                  >
+                    {historyError}
+                  </p>
+                ) : null}
+
+                <div className="border-t border-border/70 pt-2">
+                  {confirmDeleteAll ? (
+                    <div className="flex flex-col gap-1.5 rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs">
+                      <span className="font-medium text-destructive">
+                        Delete all saved chats permanently?
+                      </span>
+                      <div className="flex gap-1.5">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="border-destructive text-destructive hover:bg-destructive/10"
+                          onClick={() => {
+                            setConfirmDeleteAll(false);
+                            if (onDeleteAllHistory) {
+                              onDeleteAllHistory();
+                            } else {
+                              clearAllConversations();
+                            }
+                          }}
+                        >
+                          Confirm Delete All
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setConfirmDeleteAll(false)}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </div>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="w-full text-destructive hover:bg-destructive/10"
+                      onClick={() => setConfirmDeleteAll(true)}
+                    >
+                      <Trash2 className="size-3.5" aria-hidden="true" />
+                      <span>Delete all my history</span>
+                    </Button>
+                  )}
+                </div>
               </CardContent>
             </Card>
           ) : null}

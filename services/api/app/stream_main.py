@@ -7,6 +7,7 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -19,6 +20,8 @@ from app.auth import (
 )
 from app.clinical_routes import build_default_orchestrator
 from app.config import Settings, get_settings
+from app.history_routes import get_history_store
+from app.history_store import ChatHistoryStore, build_history_store, persist_completed_turn
 from app.models import DoctorProfile
 from app.repository import DoctorAuthRepository, build_repository
 
@@ -38,6 +41,7 @@ def create_stream_app(
     settings: Settings | None = None,
     repository: DoctorAuthRepository | None = None,
     orchestrator: Any = None,
+    history_store: ChatHistoryStore | None = None,
     *,
     auth_token_header: str = "X-DocPedia-Id-Token",
 ) -> FastAPI:
@@ -59,6 +63,7 @@ def create_stream_app(
 
     application.state.auth_token_header = auth_token_header
     application.state.auth_repository = repository or build_repository(resolved_settings)
+    application.state.chat_history_store = history_store or build_history_store(resolved_settings)
     application.state.clinical_orchestrator = orchestrator or build_default_orchestrator(
         resolved_settings
     )
@@ -88,9 +93,16 @@ def create_stream_app(
         payload: OrchestratorRequest,
         verified_profile: Annotated[DoctorProfile, Depends(get_verified_profile)],
         repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
+        history_store_dep: Annotated[ChatHistoryStore, Depends(get_history_store)],
         chat_orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> StreamingResponse:
+        conv_id = payload.conv_id or str(uuid4())
+
         def _event_stream() -> Iterator[str]:
+            gated_tokens: list[str] = []
+            red_flag_category: str | None = None
+            citations_meta: list[Any] = []
+
             for item in chat_orchestrator.stream_chat(
                 payload,
                 wait_for_waking=True,
@@ -99,20 +111,46 @@ def create_stream_app(
             ):
                 event_name = item["event"]
                 data = item["data"]
-                if event_name == "done":
+                if event_name == "red_flag" and isinstance(data, dict):
+                    red_flag_category = data.get("category")
+                elif event_name == "token" and isinstance(data, dict):
+                    chunk_text = data.get("text")
+                    if isinstance(chunk_text, str):
+                        gated_tokens.append(chunk_text)
+                elif event_name == "citations" and isinstance(data, list):
+                    citations_meta = data
+                elif event_name == "done" and isinstance(data, dict):
                     flag_types = [
                         str(f.get("flag_type", ""))
                         for f in data.get("honesty_flags", [])
                         if isinstance(f, dict) and f.get("flag_type")
                     ]
+                    cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
+                    index_version = str(data.get("index_version", "unknown"))
                     repo.record_clinical_audit(
                         sub=verified_profile.sub,
                         event_type="CLINICAL_QUERY",
-                        index_version=str(data.get("index_version", "unknown")),
-                        cited_chunk_ids=[str(cid) for cid in data.get("cited_chunk_ids", [])],
+                        index_version=index_version,
+                        cited_chunk_ids=cited_chunk_ids,
                         honesty_flags=flag_types,
                         latency_ms=int(data.get("latency_ms", 0)),
                     )
+                    history_saved = persist_completed_turn(
+                        history_store_dep,
+                        sub=verified_profile.sub,
+                        conv_id=conv_id,
+                        question_text=payload.query,
+                        answer_text="".join(gated_tokens),
+                        specialty=payload.specialty or "General / Internal Medicine",
+                        citations=citations_meta,
+                        cited_chunk_ids=cited_chunk_ids,
+                        honesty_flag_codes=flag_types,
+                        red_flag_category=red_flag_category,
+                        index_version=index_version,
+                        truncated=bool(data.get("truncated", False)),
+                        fallback_used=bool(data.get("fallback_used", False)),
+                    )
+                    data = {**data, "conv_id": conv_id, "history_saved": history_saved}
                 yield f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
 
         return StreamingResponse(

@@ -96,6 +96,7 @@ class AuthAuditEvent(BaseModel):
     new_status: str | None = None
     verification_status: VerificationStatus | None = None
     result: str = "success"
+    deleted_count: int | None = None
     state_medical_council: str | None = None
     reason: str | None = None
     created_at: str
@@ -113,3 +114,68 @@ class ClinicalAuditEvent(BaseModel):
     honesty_flags: list[str] = Field(default_factory=list)
     latency_ms: int
     created_at: str
+
+
+class HistoryCitationMetadata(BaseModel):
+    """Metadata-only citation stored with persisted turns (never passage text)."""
+
+    chunk_id: str
+    title: str = ""
+    source_org: str = ""
+    year: int | None = None
+    section: str = ""
+    source_url: str = ""
+    evidence_tier: int = 6
+    license: str = ""
+    commercial_use: bool | None = None
+    needs_freshness_review: bool = False
+
+
+class HistoryConversationHeader(BaseModel):
+    """Conversation summary stored as `CONV#<conv_id>` in ChatHistoryTable."""
+
+    conv_id: str
+    title: str
+    specialty: str
+    created_at: str
+    updated_at: str
+    turn_count: int
+    expires_at: int
+
+
+class HistoryTurn(BaseModel):
+    """Single Q&A turn stored as `TURN#<conv_id>#<iso_utc_ts>#<seq4>`."""
+
+    conv_id: str
+    turn_id: str
+    question_text: str
+    answer_text: str
+    citations: list[HistoryCitationMetadata] = Field(default_factory=list)
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    honesty_flag_codes: list[str] = Field(default_factory=list)
+    red_flag_category: str | None = None
+    index_version: str
+    truncated: bool = False
+    fallback_used: bool = False
+    created_at: str
+    expires_at: int
+
+
+class HistoryListResponse(BaseModel):
+    """Paginated response for `GET /history`."""
+
+    conversations: list[HistoryConversationHeader]
+    next_token: str | None = None
+
+
+class HistoryConversationDetailResponse(BaseModel):
+    """Response for `GET /history/{conv_id}`."""
+
+    conversation: HistoryConversationHeader
+    turns: list[HistoryTurn]
+
+
+class HistoryDeleteResponse(BaseModel):
+    """Response for `DELETE /history` and `DELETE /history/{conv_id}`."""
+
+    deleted_count: int

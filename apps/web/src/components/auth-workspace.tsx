@@ -49,7 +49,16 @@ import {
   signOutDoctor,
   signUpDoctor,
 } from "@/lib/cognito-auth";
-import { useClinicalStore } from "@/lib/clinical-store";
+import {
+  deleteAllChatHistory,
+  deleteChatHistoryConversation,
+  getChatHistoryDetail,
+  listChatHistory,
+} from "@/lib/clinical-api";
+import {
+  purgeLegacyChatLocalStorage,
+  useClinicalStore,
+} from "@/lib/clinical-store";
 import type { ClinicalModule } from "@/lib/clinical-types";
 import {
   type DocPediaRuntimeConfig,
@@ -178,7 +187,15 @@ export function AuthWorkspace({
   const activeModule = useClinicalStore((s) => s.activeModule);
   const setActiveModule = useClinicalStore((s) => s.setActiveModule);
   const initForDoctor = useClinicalStore((s) => s.initForDoctor);
+  const setConversationsFromHistory = useClinicalStore(
+    (s) => s.setConversationsFromHistory
+  );
+  const setConversationDetail = useClinicalStore((s) => s.setConversationDetail);
+  const selectConversation = useClinicalStore((s) => s.selectConversation);
+  const removeConversation = useClinicalStore((s) => s.removeConversation);
+  const clearAllConversations = useClinicalStore((s) => s.clearAllConversations);
   const resetWorkspace = useClinicalStore((s) => s.resetWorkspace);
+  const historyNextToken = useClinicalStore((s) => s.historyNextToken);
   const [drugSafetyMode, setDrugSafetyMode] = useState(false);
 
   // Feedback & idle state
@@ -188,6 +205,8 @@ export function AuthWorkspace({
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [verifyNotice, setVerifyNotice] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
 
   const [lastActivityMs, setLastActivityMs] = useState<number>(() => Date.now());
   const [idleWarningSecondsLeft, setIdleWarningSecondsLeft] = useState<
@@ -256,6 +275,19 @@ export function AuthWorkspace({
         setMe(payload);
         if (payload.profile.verification_status === "VERIFIED") {
           initForDoctor(payload.sub);
+          try {
+            const hist = await listChatHistory(apiUrl, {
+              cognitoConfig:
+                cognitoOverride !== undefined ? cognitoOverride : cognitoConfig,
+              tokens: sessionTokens,
+              onTokensRefreshed: handleTokensRefreshed,
+            });
+            if (hist.conversations.length > 0 || hist.next_token) {
+              setConversationsFromHistory(hist.conversations, hist.next_token);
+            }
+          } catch {
+            // Non-blocking: sidebar retains fresh draft conversation if history unavailable
+          }
         }
         if (payload.profile.full_name) {
           setRegFullName(payload.profile.full_name);
@@ -268,8 +300,18 @@ export function AuthWorkspace({
         setProfileLoading(false);
       }
     },
-    [cognitoConfig, handleTokensRefreshed, initForDoctor]
+    [
+      cognitoConfig,
+      handleTokensRefreshed,
+      initForDoctor,
+      setConversationsFromHistory,
+    ]
   );
+
+  // Purge any legacy browser-stored chat history on page load (DPDP compliance)
+  useEffect(() => {
+    purgeLegacyChatLocalStorage();
+  }, []);
 
   // Initialize runtime config and stored session
   useEffect(() => {
@@ -650,6 +692,104 @@ export function AuthWorkspace({
     setDrugSafetyMode(Boolean(options?.drugSafety));
   };
 
+  const handleSelectConversation = useCallback(
+    async (convId: string) => {
+      selectConversation(convId);
+      const conv = useClinicalStore
+        .getState()
+        .conversations.find((c) => c.id === convId);
+      if (
+        !conv ||
+        conv.messagesLoaded ||
+        (conv.turnCount ?? 0) === 0 ||
+        !runtimeConfig ||
+        !tokens
+      ) {
+        return;
+      }
+      try {
+        const detail = await getChatHistoryDetail(
+          runtimeConfig.apiUrl,
+          sessionContext,
+          convId
+        );
+        setConversationDetail(detail);
+      } catch {
+        // Leave selected conversation in place if fetch fails cleanly
+      }
+    },
+    [runtimeConfig, selectConversation, sessionContext, setConversationDetail, tokens]
+  );
+
+  const handleDeleteConversation = useCallback(
+    async (convId: string) => {
+      setHistoryError(null);
+      if (!runtimeConfig || !tokens) {
+        removeConversation(convId);
+        return;
+      }
+      try {
+        await deleteChatHistoryConversation(
+          runtimeConfig.apiUrl,
+          sessionContext,
+          convId
+        );
+        removeConversation(convId);
+      } catch {
+        setHistoryError(
+          "Could not delete. Your history was NOT deleted. Please try again."
+        );
+      }
+    },
+    [removeConversation, runtimeConfig, sessionContext, tokens]
+  );
+
+  const handleDeleteAllHistory = useCallback(async () => {
+    setHistoryError(null);
+    if (!runtimeConfig || !tokens) {
+      clearAllConversations();
+      return;
+    }
+    try {
+      await deleteAllChatHistory(runtimeConfig.apiUrl, sessionContext);
+      clearAllConversations();
+    } catch {
+      setHistoryError(
+        "Could not delete. Your history was NOT deleted. Please try again."
+      );
+    }
+  }, [clearAllConversations, runtimeConfig, sessionContext, tokens]);
+
+  const handleLoadOlderHistory = useCallback(async () => {
+    if (!runtimeConfig || !tokens || !historyNextToken || historyLoadingMore) {
+      return;
+    }
+    setHistoryError(null);
+    setHistoryLoadingMore(true);
+    try {
+      const page = await listChatHistory(
+        runtimeConfig.apiUrl,
+        sessionContext,
+        50,
+        historyNextToken
+      );
+      setConversationsFromHistory(page.conversations, page.next_token, {
+        append: true,
+      });
+    } catch {
+      setHistoryError("Could not load older conversations. Please try again.");
+    } finally {
+      setHistoryLoadingMore(false);
+    }
+  }, [
+    historyLoadingMore,
+    historyNextToken,
+    runtimeConfig,
+    sessionContext,
+    setConversationsFromHistory,
+    tokens,
+  ]);
+
   return (
     <WorkspaceShell
       isAuthenticated={Boolean(tokens)}
@@ -659,6 +799,13 @@ export function AuthWorkspace({
       activeModule={activeModule}
       drugSafetyMode={drugSafetyMode}
       onSelectModule={handleSelectModule}
+      onSelectConversation={(cid) => void handleSelectConversation(cid)}
+      onDeleteConversation={(cid) => void handleDeleteConversation(cid)}
+      onDeleteAllHistory={() => void handleDeleteAllHistory()}
+      onLoadOlderHistory={() => void handleLoadOlderHistory()}
+      hasMoreHistory={Boolean(historyNextToken)}
+      historyLoadingMore={historyLoadingMore}
+      historyError={historyError}
       onSignOut={() => void handleSignOut()}
       idleWarningSecondsLeft={idleWarningSecondsLeft}
       onExtendSession={() => {

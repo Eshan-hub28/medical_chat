@@ -436,11 +436,13 @@ def _make_clinical_matrix_client(
 def test_all_clinical_and_admin_routes_enforce_router_dependencies() -> None:
     from fastapi.routing import APIRoute
 
-    from app.auth import require_platform_admin, require_verified_doctor
+    from app.auth import get_current_doctor, require_platform_admin, require_verified_doctor
 
     app = create_app(Settings())
     clinical_paths: list[str] = []
     admin_paths: list[str] = []
+    history_read_paths: list[str] = []
+    history_delete_paths: list[str] = []
 
     def _collect_dep_calls(dependant: Any) -> list[Any]:
         calls = [dep.call for dep in getattr(dependant, "dependencies", [])]
@@ -448,17 +450,18 @@ def test_all_clinical_and_admin_routes_enforce_router_dependencies() -> None:
             calls.extend(_collect_dep_calls(child))
         return calls
 
-    def _iter_effective_routes(routes: list[Any]) -> list[tuple[str, Any]]:
-        found: list[tuple[str, Any]] = []
+    def _iter_effective_routes(routes: list[Any]) -> list[tuple[str, set[str], Any]]:
+        found: list[tuple[str, set[str], Any]] = []
         for route in routes:
             if hasattr(route, "effective_route_contexts"):
                 for ctx in route.effective_route_contexts():
-                    found.append((ctx.path, ctx.dependant))
+                    ctx_methods = getattr(ctx, "methods", None) or set()
+                    found.append((ctx.path, ctx_methods, ctx.dependant))
             elif isinstance(route, APIRoute):
-                found.append((route.path, route.dependant))
+                found.append((route.path, route.methods or set(), route.dependant))
         return found
 
-    for path, dependant in _iter_effective_routes(app.routes):
+    for path, methods, dependant in _iter_effective_routes(app.routes):
         calls = _collect_dep_calls(dependant)
         if path.startswith("/clinical"):
             clinical_paths.append(path)
@@ -470,6 +473,17 @@ def test_all_clinical_and_admin_routes_enforce_router_dependencies() -> None:
             assert require_platform_admin in calls, (
                 f"{path} missing require_platform_admin router dependency"
             )
+        elif path.startswith("/history"):
+            if "GET" in methods:
+                history_read_paths.append(path)
+                assert require_verified_doctor in calls, (
+                    f"GET {path} missing require_verified_doctor dependency"
+                )
+            if "DELETE" in methods:
+                history_delete_paths.append(path)
+                assert get_current_doctor in calls, (
+                    f"DELETE {path} missing get_current_doctor dependency"
+                )
 
     assert "/clinical/status" in clinical_paths
     assert "/clinical/chat" in clinical_paths
@@ -477,6 +491,10 @@ def test_all_clinical_and_admin_routes_enforce_router_dependencies() -> None:
     assert "/clinical/calculators/{calculator_id}" in clinical_paths
     assert "/admin/doctors" in admin_paths
     assert "/admin/doctors/{target_sub}/decision" in admin_paths
+    assert "/history" in history_read_paths
+    assert "/history/{conv_id}" in history_read_paths
+    assert "/history" in history_delete_paths
+    assert "/history/{conv_id}" in history_delete_paths
 
 
 def test_cognito_groups_parser_variants_id_token_only_and_headers_ignored(

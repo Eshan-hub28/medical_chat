@@ -212,6 +212,7 @@ export function ClinicalChat({
         auth,
         query: trimmed,
         specialty,
+        convId,
         sessionHistory: priorHistory,
         patientContext,
         callbacks: {
@@ -359,6 +360,12 @@ export function ClinicalChat({
         </CardHeader>
 
         <CardContent className="flex flex-col gap-4">
+          {activeConversation?.loadedFromHistory ? (
+            <p className="rounded-md border border-border bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
+              Patient context is not saved in history.
+            </p>
+          ) : null}
+
           {!activeConversation || activeConversation.messages.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border bg-muted/25 p-4">
               <p className="text-xs font-medium text-foreground">
@@ -659,6 +666,9 @@ export function ClinicalChat({
                 <span>{busy ? "Streaming..." : "Ask"}</span>
               </Button>
             </div>
+            <p className="text-[11px] text-muted-foreground">
+              Do not enter patient names or identifiers. Chats are kept for 90 days.
+            </p>
           </form>
         </CardContent>
       </Card>

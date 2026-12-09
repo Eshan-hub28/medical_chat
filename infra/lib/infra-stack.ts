@@ -288,6 +288,19 @@ export class InfraStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
+    const chatHistoryTable = new dynamodb.Table(this, 'ChatHistoryTable', {
+      tableName: 'docpedia-chat-dev-chat-history',
+      partitionKey: { name: 'sub', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'item_sk', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      encryption: dynamodb.TableEncryption.AWS_MANAGED,
+      pointInTimeRecoverySpecification: {
+        pointInTimeRecoveryEnabled: true,
+      },
+      timeToLiveAttribute: 'expires_at',
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
     // 5. Python 3.12 FastAPI Lambda (Mangum adapter, $0-when-idle)
     const apiLogGroup = new logs.LogGroup(this, 'ApiHandlerLogGroup', {
       retention: logs.RetentionDays.TWO_WEEKS,
@@ -327,6 +340,20 @@ export class InfraStack extends cdk.Stack {
         effect: iam.Effect.ALLOW,
         actions: ['dynamodb:PutItem', 'dynamodb:Query', 'dynamodb:DescribeTable'],
         resources: [authAuditTable.tableArn],
+      }),
+    );
+
+    apiLambdaRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [
+          'dynamodb:PutItem',
+          'dynamodb:UpdateItem',
+          'dynamodb:Query',
+          'dynamodb:GetItem',
+          'dynamodb:BatchWriteItem',
+        ],
+        resources: [chatHistoryTable.tableArn],
       }),
     );
 
@@ -421,6 +448,7 @@ export class InfraStack extends cdk.Stack {
         COGNITO_CLIENT_ID: userPoolClient.userPoolClientId,
         DOCTOR_PROFILES_TABLE: doctorProfilesTable.tableName,
         AUTH_AUDIT_TABLE: authAuditTable.tableName,
+        CHAT_HISTORY_TABLE: chatHistoryTable.tableName,
       },
     });
 
@@ -456,6 +484,14 @@ export class InfraStack extends cdk.Stack {
         effect: iam.Effect.ALLOW,
         actions: ['dynamodb:PutItem'],
         resources: [authAuditTable.tableArn],
+      }),
+    );
+
+    chatStreamRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+        resources: [chatHistoryTable.tableArn],
       }),
     );
 
@@ -547,6 +583,7 @@ export class InfraStack extends cdk.Stack {
         COGNITO_CLIENT_ID: userPoolClient.userPoolClientId,
         DOCTOR_PROFILES_TABLE: doctorProfilesTable.tableName,
         AUTH_AUDIT_TABLE: authAuditTable.tableName,
+        CHAT_HISTORY_TABLE: chatHistoryTable.tableName,
         AWS_LAMBDA_EXEC_WRAPPER: '/opt/bootstrap',
         AWS_LWA_INVOKE_MODE: 'RESPONSE_STREAM',
         AWS_LWA_READINESS_CHECK_PATH: '/api/chat/health',
@@ -598,6 +635,7 @@ export class InfraStack extends cdk.Stack {
         allowMethods: [
           apigwv2.CorsHttpMethod.GET,
           apigwv2.CorsHttpMethod.POST,
+          apigwv2.CorsHttpMethod.DELETE,
           apigwv2.CorsHttpMethod.OPTIONS,
         ],
         allowHeaders: ['Content-Type', 'Authorization'],
@@ -651,6 +689,20 @@ export class InfraStack extends cdk.Stack {
     httpApi.addRoutes({
       path: '/clinical/{proxy+}',
       methods: [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.POST],
+      integration: apiLambdaIntegration,
+      authorizer: jwtAuthorizer,
+    });
+
+    httpApi.addRoutes({
+      path: '/history',
+      methods: [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.DELETE],
+      integration: apiLambdaIntegration,
+      authorizer: jwtAuthorizer,
+    });
+
+    httpApi.addRoutes({
+      path: '/history/{proxy+}',
+      methods: [apigwv2.HttpMethod.GET, apigwv2.HttpMethod.DELETE],
       integration: apiLambdaIntegration,
       authorizer: jwtAuthorizer,
     });

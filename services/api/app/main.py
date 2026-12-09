@@ -19,6 +19,8 @@ from app.auth import (
 )
 from app.clinical_routes import build_default_orchestrator, create_clinical_router
 from app.config import Settings, get_settings
+from app.history_routes import create_history_router
+from app.history_store import ChatHistoryStore, build_history_store
 from app.models import (
     DoctorIdentity,
     DoctorProfile,
@@ -61,6 +63,7 @@ def create_app(
     repository: DoctorAuthRepository | None = None,
     orchestrator: Any = None,
     group_sync: CognitoGroupSync | None = None,
+    history_store: ChatHistoryStore | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -85,6 +88,7 @@ def create_app(
 
     application.state.auth_token_header = "Authorization"
     application.state.auth_repository = repository or build_repository(resolved_settings)
+    application.state.chat_history_store = history_store or build_history_store(resolved_settings)
     application.state.cognito_group_sync = group_sync or build_group_sync(resolved_settings)
     application.state.clinical_orchestrator = orchestrator or build_default_orchestrator(
         resolved_settings
@@ -262,6 +266,7 @@ def create_app(
 
     application.include_router(admin_router)
     application.include_router(create_clinical_router())
+    application.include_router(create_history_router())
 
     return application
 

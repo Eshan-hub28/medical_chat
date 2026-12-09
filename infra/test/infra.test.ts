@@ -205,6 +205,22 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         { AttributeName: 'event_sk', KeyType: 'RANGE' },
       ],
     });
+
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'docpedia-chat-dev-chat-history',
+      BillingMode: 'PAY_PER_REQUEST',
+      KeySchema: [
+        { AttributeName: 'sub', KeyType: 'HASH' },
+        { AttributeName: 'item_sk', KeyType: 'RANGE' },
+      ],
+      PointInTimeRecoverySpecification: {
+        PointInTimeRecoveryEnabled: true,
+      },
+      TimeToLiveSpecification: {
+        AttributeName: 'expires_at',
+        Enabled: true,
+      },
+    });
   });
 
   test('configures HTTP API JWT authorizer protecting /me, /me/verification, and /admin/{proxy+} while keeping /health public', () => {
@@ -240,6 +256,36 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
       RouteKey: 'GET /clinical/{proxy+}',
       AuthorizationType: 'JWT',
       AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'GET /history',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'DELETE /history',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'GET /history/{proxy+}',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
+      RouteKey: 'DELETE /history/{proxy+}',
+      AuthorizationType: 'JWT',
+      AuthorizerId: Match.anyValue(),
+    });
+
+    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      CorsConfiguration: Match.objectLike({
+        AllowMethods: Match.arrayWith(['GET', 'POST', 'DELETE', 'OPTIONS']),
+      }),
     });
   });
 
@@ -465,6 +511,13 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         }),
         expect.objectContaining({
           Effect: 'Allow',
+          Action: ['dynamodb:PutItem', 'dynamodb:UpdateItem'],
+          Resource: {
+            'Fn::GetAtt': [expect.stringMatching(/^ChatHistoryTable/), 'Arn'],
+          },
+        }),
+        expect.objectContaining({
+          Effect: 'Allow',
           Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
           Resource: [
             'arn:aws:bedrock:ap-south-1:718205845785:inference-profile/in.anthropic.claude-haiku-4-5-20251001-v1:0',
@@ -475,13 +528,61 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         }),
       ]),
     );
-    // Zero Cognito permissions on ChatStreamRole
+    // Zero Cognito permissions on ChatStreamRole and exact ChatHistoryTable actions on both roles
     for (const stmt of statements) {
       const actions: string[] = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
       for (const action of actions) {
         expect(action).not.toMatch(/^cognito-idp:/);
       }
+      const resStr = JSON.stringify(stmt.Resource);
+      if (resStr.includes('ChatHistoryTable')) {
+        expect(actions).toEqual(['dynamodb:PutItem', 'dynamodb:UpdateItem']);
+        expect(stmt.Resource).toEqual({
+          'Fn::GetAtt': [expect.stringMatching(/^ChatHistoryTable/), 'Arn'],
+        });
+      }
     }
+
+    const apiPolicyEntry = Object.entries(policies).find(([, res]) => {
+      const roles = res.Properties?.Roles ?? [];
+      return roles.some(
+        (r: { Ref?: string }) =>
+          typeof r?.Ref === 'string' && r.Ref.startsWith('ApiHandlerRole'),
+      );
+    });
+    expect(apiPolicyEntry).toBeDefined();
+    const apiStatements = apiPolicyEntry![1].Properties.PolicyDocument.Statement;
+    const apiChatHistoryStmt = apiStatements.find((s: { Resource?: unknown }) =>
+      JSON.stringify(s.Resource).includes('ChatHistoryTable'),
+    );
+    expect(apiChatHistoryStmt).toBeDefined();
+    expect(apiChatHistoryStmt.Action).toEqual([
+      'dynamodb:PutItem',
+      'dynamodb:UpdateItem',
+      'dynamodb:Query',
+      'dynamodb:GetItem',
+      'dynamodb:BatchWriteItem',
+    ]);
+    expect(apiChatHistoryStmt.Resource).toEqual({
+      'Fn::GetAtt': [expect.stringMatching(/^ChatHistoryTable/), 'Arn'],
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Handler: 'app.lambda_handler.handler',
+      Environment: {
+        Variables: Match.objectLike({
+          CHAT_HISTORY_TABLE: { Ref: Match.stringLikeRegexp('^ChatHistoryTable') },
+        }),
+      },
+    });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Handler: 'run.sh',
+      Environment: {
+        Variables: Match.objectLike({
+          CHAT_HISTORY_TABLE: { Ref: Match.stringLikeRegexp('^ChatHistoryTable') },
+        }),
+      },
+    });
   });
 
   test('exposes required stack outputs for CloudFront, HTTP API, and Cognito', () => {

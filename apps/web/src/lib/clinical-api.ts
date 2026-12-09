@@ -9,6 +9,9 @@ import type {
   CalculatorOutput,
   CitationMetadata,
   ClinicalSpecialty,
+  HistoryConversationDetailResponse,
+  HistoryDeleteResponse,
+  HistoryListResponse,
   HonestyFlag,
   OrchestratorResponse,
   PatientContext,
@@ -28,6 +31,8 @@ export interface StreamCallbacks {
     fallback_used: boolean;
     latency_ms: number;
     truncated?: boolean;
+    conv_id?: string | null;
+    history_saved?: boolean;
   }) => void;
 }
 
@@ -208,6 +213,9 @@ function dispatchSseBlock(block: string, cb: StreamCallbacks): void {
         fallback_used: Boolean(data?.fallback_used),
         latency_ms: Number(data?.latency_ms ?? 0),
         truncated: Boolean(data?.truncated),
+        conv_id: typeof data?.conv_id === "string" ? data.conv_id : undefined,
+        history_saved:
+          typeof data?.history_saved === "boolean" ? data.history_saved : undefined,
       });
       break;
   }
@@ -235,6 +243,8 @@ function applyJsonResponse(
     fallback_used: Boolean(res.fallback_used),
     latency_ms: Number(res.latency_ms ?? 0),
     truncated: false,
+    conv_id: res.conv_id,
+    history_saved: res.history_saved,
   });
 }
 
@@ -257,6 +267,7 @@ export async function streamClinicalChat(params: {
   auth: ApiAuth;
   query: string;
   specialty: ClinicalSpecialty;
+  convId?: string;
   sessionHistory: Array<{ role: "user" | "assistant"; content: string }>;
   patientContext: PatientContext;
   callbacks: StreamCallbacks;
@@ -269,6 +280,7 @@ export async function streamClinicalChat(params: {
     JSON.stringify({
       query: contextualQuery,
       specialty: params.specialty,
+      ...(params.convId ? { conv_id: params.convId } : {}),
       session_history: sanitizedHistory,
       stream,
     });
@@ -367,4 +379,68 @@ export async function streamClinicalChat(params: {
     }
     await runJsonFallback();
   }
+}
+
+export async function listChatHistory(
+  apiUrl: string,
+  auth: ApiAuth,
+  limit = 50,
+  nextToken?: string
+): Promise<HistoryListResponse> {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (nextToken) {
+    params.set("next_token", nextToken);
+  }
+  const res = await authorizedFetch(`${apiUrl}/history?${params.toString()}`, {}, auth);
+  if (!res.ok) {
+    throw new Error(await formatHttpError(res, "Failed to load chat history"));
+  }
+  return (await res.json()) as HistoryListResponse;
+}
+
+export async function getChatHistoryDetail(
+  apiUrl: string,
+  auth: ApiAuth,
+  convId: string
+): Promise<HistoryConversationDetailResponse> {
+  const res = await authorizedFetch(
+    `${apiUrl}/history/${encodeURIComponent(convId)}`,
+    {},
+    auth
+  );
+  if (!res.ok) {
+    throw new Error(await formatHttpError(res, "Failed to load conversation"));
+  }
+  return (await res.json()) as HistoryConversationDetailResponse;
+}
+
+export async function deleteChatHistoryConversation(
+  apiUrl: string,
+  auth: ApiAuth,
+  convId: string
+): Promise<HistoryDeleteResponse> {
+  const res = await authorizedFetch(
+    `${apiUrl}/history/${encodeURIComponent(convId)}`,
+    { method: "DELETE" },
+    auth
+  );
+  if (!res.ok) {
+    throw new Error(await formatHttpError(res, "Failed to delete conversation"));
+  }
+  return (await res.json()) as HistoryDeleteResponse;
+}
+
+export async function deleteAllChatHistory(
+  apiUrl: string,
+  auth: ApiAuth
+): Promise<HistoryDeleteResponse> {
+  const res = await authorizedFetch(
+    `${apiUrl}/history`,
+    { method: "DELETE" },
+    auth
+  );
+  if (!res.ok) {
+    throw new Error(await formatHttpError(res, "Failed to delete chat history"));
+  }
+  return (await res.json()) as HistoryDeleteResponse;
 }

@@ -109,7 +109,7 @@ export function EvidenceDrawer() {
                           isSelected ? "" : "line-clamp-4"
                         }`}
                       >
-                        {citation.text}
+                        {citation.text || "passage text not stored"}
                       </p>
 
                       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2 text-[11px] text-muted-foreground">

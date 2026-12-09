@@ -43,6 +43,9 @@ def _format_decision_reason(decision: AdminDecision, reason: str | None) -> str 
 
 def _row_or_item_to_audit(d: dict[str, Any]) -> AuthAuditEvent:
     new_status = d.get("new_status") or d.get("verification_status")
+    verif_status = d.get("verification_status")
+    if verif_status is None and new_status in {"UNVERIFIED", "PENDING", "VERIFIED", "REJECTED"}:
+        verif_status = new_status
     return AuthAuditEvent(
         sub=str(d["sub"]),
         event_sk=str(d["event_sk"]),
@@ -50,8 +53,11 @@ def _row_or_item_to_audit(d: dict[str, Any]) -> AuthAuditEvent:
         actor_sub=str(d["actor_sub"]),
         old_status=str(d["old_status"]) if d.get("old_status") is not None else None,
         new_status=str(new_status) if new_status is not None else None,
-        verification_status=d.get("verification_status") or new_status,
+        verification_status=verif_status,
         result=str(d.get("result") or "success"),
+        deleted_count=(
+            int(d["deleted_count"]) if d.get("deleted_count") is not None else None
+        ),
         state_medical_council=d.get("state_medical_council"),
         reason=d.get("reason"),
         created_at=str(d["created_at"]),
@@ -115,6 +121,13 @@ class DoctorAuthRepository(Protocol):
 
     def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]: ...
 
+    def record_history_deleted_audit(
+        self,
+        *,
+        sub: str,
+        deleted_count: int,
+    ) -> AuthAuditEvent: ...
+
 
 class SqliteDoctorAuthRepository:
     """Local-dev and unit-test SQLite repository ($0 local fallback)."""
@@ -166,6 +179,7 @@ class SqliteDoctorAuthRepository:
                 "old_status TEXT",
                 "new_status TEXT",
                 "result TEXT NOT NULL DEFAULT 'success'",
+                "deleted_count INTEGER",
             ):
                 try:
                     self._conn.execute(f"ALTER TABLE auth_audit ADD COLUMN {col_def}")
@@ -506,6 +520,46 @@ class SqliteDoctorAuthRepository:
             )
         return results
 
+    def record_history_deleted_audit(
+        self,
+        *,
+        sub: str,
+        deleted_count: int,
+    ) -> AuthAuditEvent:
+        now_iso = _iso(_utc_now())
+        event = AuthAuditEvent(
+            sub=sub,
+            event_sk=f"{now_iso}#HISTORY_DEL#{uuid4().hex[:8]}",
+            event_type="HISTORY_DELETED",
+            actor_sub=sub,
+            old_status=None,
+            new_status=None,
+            result=f"deleted_count={int(deleted_count)}",
+            deleted_count=int(deleted_count),
+            created_at=now_iso,
+        )
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO auth_audit (
+                    sub, event_sk, event_type, actor_sub,
+                    old_status, new_status, result, deleted_count, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.sub,
+                    event.event_sk,
+                    event.event_type,
+                    event.actor_sub,
+                    event.old_status,
+                    event.new_status,
+                    event.result,
+                    event.deleted_count,
+                    event.created_at,
+                ),
+            )
+        return event
+
     def _insert_audit(self, event: AuthAuditEvent) -> None:
         self._conn.execute(
             """
@@ -811,6 +865,37 @@ class DynamoDoctorAuthRepository:
             for item in resp.get("Items", [])
             if item.get("event_type") in {"CLINICAL_QUERY", "CALCULATOR_EXECUTION"}
         ]
+
+    def record_history_deleted_audit(
+        self,
+        *,
+        sub: str,
+        deleted_count: int,
+    ) -> AuthAuditEvent:
+        now_iso = _iso(_utc_now())
+        event = AuthAuditEvent(
+            sub=sub,
+            event_sk=f"{now_iso}#HISTORY_DEL#{uuid4().hex[:8]}",
+            event_type="HISTORY_DELETED",
+            actor_sub=sub,
+            old_status=None,
+            new_status=None,
+            result=f"deleted_count={int(deleted_count)}",
+            deleted_count=int(deleted_count),
+            created_at=now_iso,
+        )
+        self._audit_table.put_item(
+            Item={
+                "sub": event.sub,
+                "event_sk": event.event_sk,
+                "event_type": event.event_type,
+                "actor_sub": event.actor_sub,
+                "result": event.result,
+                "deleted_count": int(deleted_count),
+                "created_at": event.created_at,
+            }
+        )
+        return event
 
     def _write_audit(self, event: AuthAuditEvent) -> None:
         item = {

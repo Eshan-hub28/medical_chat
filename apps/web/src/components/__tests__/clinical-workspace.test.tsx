@@ -1177,4 +1177,318 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
       });
     }
   });
+
+  it("purges legacy localStorage chats, loads sidebar & turns from /history API without writing chat text locally, and deletes history", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    window.localStorage.setItem(
+      "docpedia_chats_v1_doc-hist-1",
+      JSON.stringify([{ id: "old", title: "Legacy PHI leak" }])
+    );
+    window.localStorage.setItem(
+      "docpedia_chats_v1_other-doc",
+      JSON.stringify([{ id: "old2", title: "Another leak" }])
+    );
+
+    const savedConvId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const deletedUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-hist-1",
+              email: "dr.hist@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-hist-1",
+                email: "dr.hist@hospital.in",
+                full_name: "Dr. History",
+                nmc_registration_no: "KMC/2021/1001",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history?")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: savedConvId,
+                  title: "Saved Renal Question",
+                  specialty: "General / Internal Medicine",
+                  created_at: "2026-12-09T10:00:00Z",
+                  updated_at: "2026-12-09T10:01:00Z",
+                  turn_count: 1,
+                  expires_at: 2_000_000_000,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url === `http://localhost:8000/history/${savedConvId}` && (!init?.method || init.method === "GET")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversation: {
+                conv_id: savedConvId,
+                title: "Saved Renal Question",
+                specialty: "General / Internal Medicine",
+                created_at: "2026-12-09T10:00:00Z",
+                updated_at: "2026-12-09T10:01:00Z",
+                turn_count: 1,
+                expires_at: 2_000_000_000,
+              },
+              turns: [
+                {
+                  conv_id: savedConvId,
+                  turn_id: "t1",
+                  question_text: "What eGFR contraindicates metformin?",
+                  answer_text: "Contraindicated if eGFR < 30 mL/min [c_hist_1].",
+                  citations: [
+                    {
+                      chunk_id: "c_hist_1",
+                      title: "Metformin USPI",
+                      source_org: "openFDA",
+                      year: 2025,
+                      section: "Contraindications",
+                      source_url: "https://api.fda.gov/metformin",
+                      evidence_tier: 1,
+                      license: "Public Domain",
+                      commercial_use: true,
+                      needs_freshness_review: false,
+                    },
+                  ],
+                  cited_chunk_ids: ["c_hist_1"],
+                  honesty_flag_codes: [],
+                  red_flag_category: null,
+                  index_version: "pgvector-v1",
+                  truncated: false,
+                  fallback_used: false,
+                  created_at: "2026-12-09T10:00:00Z",
+                  expires_at: 2_000_000_000,
+                },
+              ],
+            }),
+          });
+        }
+        if (
+          init?.method === "DELETE" &&
+          (url === `http://localhost:8000/history/${savedConvId}` || url === "http://localhost:8000/history")
+        ) {
+          deletedUrls.push(url);
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ deleted_count: 2 }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+
+    // 1. Legacy localStorage chat keys removed and notice rendered under question box
+    await waitFor(() => {
+      expect(screen.getByText(/saved renal question/i)).toBeInTheDocument();
+    });
+    expect(window.localStorage.getItem("docpedia_chats_v1_doc-hist-1")).toBeNull();
+    expect(window.localStorage.getItem("docpedia_chats_v1_other-doc")).toBeNull();
+    expect(
+      screen.getByText(/do not enter patient names or identifiers\. chats are kept for 90 days\./i)
+    ).toBeInTheDocument();
+
+    // 2. Click loaded conversation -> GET /history/{conv_id}, metadata citations show "passage text not stored"
+    // and loaded history note "Patient context is not saved in history."
+    fireEvent.click(screen.getByRole("button", { name: /^saved renal question/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/what egfr contraindicates metformin/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/passage text not stored/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/patient context is not saved in history\./i)
+    ).toBeInTheDocument();
+
+    // 3. Delete single conversation requires confirmation step (J3), then calls DELETE /history/{conv_id}
+    fireEvent.click(screen.getByRole("button", { name: /delete conversation saved renal question/i }));
+    expect(deletedUrls).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: /^confirm delete$/i }));
+    await waitFor(() => {
+      expect(deletedUrls).toContain(`http://localhost:8000/history/${savedConvId}`);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /delete all my history/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm delete all/i }));
+    await waitFor(() => {
+      expect(deletedUrls).toContain("http://localhost:8000/history");
+    });
+
+    // Ensure zero docpedia_chats_v1_* keys exist in localStorage after interactions
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      expect(k?.startsWith("docpedia_chats_v1_")).toBe(false);
+    }
+  });
+
+  it("keeps history and shows error when DELETE fails, and loads older page via next_token", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const conv1 = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    const conv2 = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const requestedTokens: Array<string | null> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-j1-1",
+              email: "dr.j1@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-j1-1",
+                email: "dr.j1@hospital.in",
+                full_name: "Dr. DeleteError",
+                nmc_registration_no: "KMC/2021/1002",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history?")) {
+          const parsedUrl = new URL(url);
+          const token = parsedUrl.searchParams.get("next_token");
+          requestedTokens.push(token);
+          if (!token) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                conversations: [
+                  {
+                    conv_id: conv1,
+                    title: "Recent Chest Pain Consult",
+                    specialty: "General / Internal Medicine",
+                    created_at: "2026-12-09T11:00:00Z",
+                    updated_at: "2026-12-09T11:05:00Z",
+                    turn_count: 1,
+                    expires_at: 2_000_000_000,
+                  },
+                ],
+                next_token: "page-2-cursor",
+              }),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: conv2,
+                  title: "Older Diabetes Consult",
+                  specialty: "Diabetology & Cardiology",
+                  created_at: "2026-12-08T09:00:00Z",
+                  updated_at: "2026-12-08T09:05:00Z",
+                  turn_count: 2,
+                  expires_at: 2_000_000_000,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url === `http://localhost:8000/history/${conv1}` && init?.method === "DELETE") {
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            json: async () => ({ detail: "Internal error" }),
+          });
+        }
+        if (url === "http://localhost:8000/history" && init?.method === "DELETE") {
+          return Promise.reject(new TypeError("Network offline"));
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+
+    // J7: Initial page loads Recent Chest Pain Consult and shows Load older
+    await waitFor(() => {
+      expect(screen.getByText(/recent chest pain consult/i)).toBeInTheDocument();
+    });
+    const loadOlderBtn = screen.getByRole("button", { name: /load older/i });
+    fireEvent.click(loadOlderBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/older diabetes consult/i)).toBeInTheDocument();
+    });
+    expect(requestedTokens.filter((t) => t !== null)).toEqual(["page-2-cursor"]);
+    expect(screen.queryByRole("button", { name: /load older/i })).not.toBeInTheDocument();
+
+    // J1: Failing single DELETE keeps item and shows error
+    fireEvent.click(
+      screen.getByRole("button", { name: /delete conversation recent chest pain consult/i })
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^confirm delete$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/could not delete\. your history was not deleted\. please try again\./i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText(/recent chest pain consult/i)).toBeInTheDocument();
+
+    // J1: Failing DELETE /history keeps all items and shows error
+    fireEvent.click(screen.getByRole("button", { name: /delete all my history/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm delete all/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/could not delete\. your history was not deleted\. please try again\./i)
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText(/recent chest pain consult/i)).toBeInTheDocument();
+    expect(screen.getByText(/older diabetes consult/i)).toBeInTheDocument();
+  });
 });

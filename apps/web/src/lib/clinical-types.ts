@@ -72,6 +72,8 @@ export interface OrchestratorResponse {
   index_version: string;
   latency_ms: number;
   fallback_used: boolean;
+  conv_id?: string | null;
+  history_saved?: boolean;
   disclaimer?: string;
 }
 
@@ -104,6 +106,62 @@ export interface Conversation {
   specialty: ClinicalSpecialty;
   updatedAt: string;
   messages: ChatMessage[];
+  messagesLoaded?: boolean;
+  loadedFromHistory?: boolean;
+  turnCount?: number;
+}
+
+export interface HistoryCitationMetadata {
+  chunk_id: string;
+  title: string;
+  source_org: string;
+  year: number | null;
+  section: string;
+  source_url: string;
+  evidence_tier: number;
+  license: string;
+  commercial_use: boolean | null;
+  needs_freshness_review: boolean;
+}
+
+export interface HistoryConversationHeader {
+  conv_id: string;
+  title: string;
+  specialty: string;
+  created_at: string;
+  updated_at: string;
+  turn_count: number;
+  expires_at: number;
+}
+
+export interface HistoryTurn {
+  conv_id: string;
+  turn_id: string;
+  question_text: string;
+  answer_text: string;
+  citations: HistoryCitationMetadata[];
+  cited_chunk_ids: string[];
+  honesty_flag_codes: string[];
+  red_flag_category: string | null;
+  index_version: string;
+  truncated: boolean;
+  fallback_used: boolean;
+  created_at: string;
+  expires_at: number;
+}
+
+export interface HistoryListResponse {
+  conversations: HistoryConversationHeader[];
+  next_token: string | null;
+}
+
+export interface HistoryConversationDetailResponse {
+  conversation: HistoryConversationHeader;
+  turns: HistoryTurn[];
+}
+
+export interface HistoryDeleteResponse {
+  deleted_count: number;
 }
 
 export interface PatientContext {
