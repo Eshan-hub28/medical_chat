@@ -778,4 +778,403 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     expect(onTokensRefreshed).toHaveBeenCalledTimes(1);
     expect(callCount).toBe(2);
   });
+
+  it("uses same-origin /api/chat/stream with X-DocPedia-Id-Token, x-amz-content-sha256, and waking indicator on non-localhost", async () => {
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "d123456.cloudfront.net" },
+    });
+
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    let capturedUrl = "";
+    let capturedHeaders: Headers | null = null;
+    let capturedBodyBytes: Uint8Array | null = null;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "https://api-dev.docpedia.example",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "chat-dev",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-cloud-1",
+              email: "dr.cloud@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-cloud-1",
+                email: "dr.cloud@hospital.in",
+                full_name: "Dr. Cloud User",
+                nmc_registration_no: "KMC/2021/1111",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url === "/api/chat/stream") {
+          capturedUrl = url;
+          capturedHeaders = new Headers(init?.headers);
+          capturedBodyBytes = init?.body as Uint8Array;
+          const encoder = new TextEncoder();
+          const sse = [
+            `event: status\ndata: ${JSON.stringify({ state: "waking", elapsed_s: 5 })}\n\n`,
+            `event: token\ndata: ${JSON.stringify({ text: "Metformin 500 mg daily [c1]." })}\n\n`,
+            `event: citations\ndata: ${JSON.stringify([])}\n\n`,
+            `event: honesty_flags\ndata: ${JSON.stringify([])}\n\n`,
+            `event: done\ndata: ${JSON.stringify({ index_version: "pgvector-v1", latency_ms: 5100, fallback_used: false })}\n\n`,
+          ];
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode(sse[0]));
+              setTimeout(() => {
+                for (const part of sse.slice(1)) {
+                  controller.enqueue(encoder.encode(part));
+                }
+                controller.close();
+              }, 30);
+            },
+          });
+          return Promise.resolve(
+            new Response(stream, {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    try {
+      render(<AuthWorkspace />);
+      await waitFor(() => {
+        expect(screen.getByPlaceholderText(/ask a clinical question/i)).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByPlaceholderText(/ask a clinical question/i), {
+        target: { value: "Metformin dosing" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/knowledge base is waking up\.\.\./i)
+        ).toBeInTheDocument();
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/metformin 500 mg daily/i)
+        ).toBeInTheDocument();
+      });
+
+      expect(capturedUrl).toBe("/api/chat/stream");
+      expect(capturedHeaders?.get("Authorization")).toBeNull();
+      expect(capturedHeaders?.get("X-DocPedia-Id-Token")).toBe(TEST_SESSION.idToken);
+      expect(capturedHeaders?.get("Accept")).toBe("text/event-stream");
+      expect(capturedHeaders?.get("Content-Type")).toBe("application/json");
+      const shaHeader = capturedHeaders?.get("x-amz-content-sha256");
+      expect(shaHeader).toMatch(/^[0-9a-f]{64}$/);
+
+      expect(ArrayBuffer.isView(capturedBodyBytes)).toBe(true);
+      const view = capturedBodyBytes!;
+      const copy = new Uint8Array(view.byteLength);
+      copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+      const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+      const expectedHex = Array.from(new Uint8Array(digest), (b) =>
+        b.toString(16).padStart(2, "0")
+      ).join("");
+      expect(shaHeader).toBe(expectedHex);
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("falls back to HTTP API /clinical/chat stream:false on network failure but not 403", async () => {
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "d123456.cloudfront.net" },
+    });
+
+    try {
+      const fetchCalls: string[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+          fetchCalls.push(`${url}::${new Headers(init?.headers).get("Authorization") ?? "none"}`);
+          if (url === "/api/chat/stream") {
+            return Promise.reject(new TypeError("Failed to fetch"));
+          }
+          if (url === "https://api-dev.docpedia.example/clinical/chat") {
+            const parsed = JSON.parse(String(init?.body)) as { stream: boolean };
+            expect(parsed.stream).toBe(false);
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                answer: "Fallback answer [c1].",
+                red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                citations: [],
+                honesty_flags: [],
+                index_version: "pgvector-v1",
+                latency_ms: 100,
+                fallback_used: false,
+              }),
+            });
+          }
+          return Promise.resolve({ ok: false, status: 404 });
+        })
+      );
+
+      let tokensReceived = "";
+      await streamClinicalChat({
+        apiUrl: "https://api-dev.docpedia.example",
+        auth: TEST_SESSION.idToken,
+        query: "Metformin dosing",
+        specialty: "General / Internal Medicine",
+        sessionHistory: [],
+        patientContext: {
+          age: "",
+          sex: "",
+          weight_kg: "",
+          pregnancy: false,
+          allergies: "",
+          egfr: "",
+          current_meds: "",
+        },
+        callbacks: {
+          onToken: (t) => {
+            tokensReceived += t;
+          },
+        },
+      });
+      expect(tokensReceived).toBe("Fallback answer [c1].");
+      expect(fetchCalls).toEqual([
+        "/api/chat/stream::none",
+        `https://api-dev.docpedia.example/clinical/chat::Bearer ${TEST_SESSION.idToken}`,
+      ]);
+
+      // Must NOT fall back on 403 from /api/chat/stream
+      fetchCalls.length = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((url: string) => {
+          fetchCalls.push(url);
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "not_verified", status: "PENDING" }), {
+              status: 403,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        })
+      );
+      await expect(
+        streamClinicalChat({
+          apiUrl: "https://api-dev.docpedia.example",
+          auth: TEST_SESSION.idToken,
+          query: "Metformin dosing",
+          specialty: "General / Internal Medicine",
+          sessionHistory: [],
+          patientContext: {
+            age: "",
+            sex: "",
+            weight_kg: "",
+            pregnancy: false,
+            allergies: "",
+            egfr: "",
+            current_meds: "",
+          },
+          callbacks: {},
+        })
+      ).rejects.toThrow("Clinical tools require VERIFIED status (current: PENDING).");
+      expect(fetchCalls).toEqual(["/api/chat/stream"]);
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it("replaces partial streamed text on mid-stream JSON fallback and shows Answer interrupted when truncated", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const encoder = new TextEncoder();
+    const originalLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, hostname: "d123456.cloudfront.net" },
+    });
+
+    try {
+      // 1. Unit-level: mid-stream crash replaces partial streamed tokens via onReplaceText
+      let readStep = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((url: string) => {
+          if (url === "/api/chat/stream") {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "text/event-stream" }),
+              body: {
+                getReader: () => ({
+                  read: async () => {
+                    readStep += 1;
+                    if (readStep === 1) {
+                      return {
+                        done: false,
+                        value: encoder.encode(
+                          'event: token\ndata: {"text":"Partial streamed "}\n\n'
+                        ),
+                      };
+                    }
+                    throw new TypeError("Stream aborted mid-body");
+                  },
+                }),
+              },
+            });
+          }
+          if (url === "https://api-dev.docpedia.example/clinical/chat") {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                answer: "Clean JSON fallback [c1].",
+                red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                citations: [],
+                honesty_flags: [],
+                index_version: "pgvector-v1",
+                latency_ms: 85,
+                fallback_used: false,
+              }),
+            });
+          }
+          return Promise.resolve({ ok: false, status: 404 });
+        })
+      );
+
+      let contentBuffer = "";
+      let wasTruncated = false;
+      await streamClinicalChat({
+        apiUrl: "https://api-dev.docpedia.example",
+        auth: TEST_SESSION.idToken,
+        query: "Metformin dosing",
+        specialty: "General / Internal Medicine",
+        sessionHistory: [],
+        patientContext: {
+          age: "",
+          sex: "",
+          weight_kg: "",
+          pregnancy: false,
+          allergies: "",
+          egfr: "",
+          current_meds: "",
+        },
+        callbacks: {
+          onToken: (t) => {
+            contentBuffer += t;
+          },
+          onReplaceText: (text) => {
+            contentBuffer = text;
+          },
+          onDone: (meta) => {
+            wasTruncated = Boolean(meta.truncated);
+          },
+        },
+      });
+      expect(contentBuffer).toBe("Clean JSON fallback [c1].");
+      expect(wasTruncated).toBe(false);
+
+      // 2. UI-level: truncated SSE done renders "Answer interrupted"
+      const ssePayload = [
+        'event: token\ndata: {"text":"Metformin 500 mg [c1]."}\n\n',
+        'event: citations\ndata: []\n\n',
+        'event: honesty_flags\ndata: []\n\n',
+        'event: done\ndata: {"index_version":"pgvector-v1","fallback_used":false,"latency_ms":90,"truncated":true}\n\n',
+      ].join("");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((url: string) => {
+          if (url === "/config.json") {
+            return Promise.resolve({
+              ok: true,
+              json: async () => ({
+                apiUrl: "https://api-dev.docpedia.example",
+                cognitoUserPoolId: "ap-south-1_test",
+                cognitoClientId: "client-123",
+                awsRegion: "ap-south-1",
+                environment: "chat-dev",
+              }),
+            });
+          }
+          if (url.endsWith("/me")) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sub: "doc-trunc-1",
+                email: "dr.trunc@hospital.in",
+                groups: ["VerifiedDoctor"],
+                profile: {
+                  sub: "doc-trunc-1",
+                  email: "dr.trunc@hospital.in",
+                  full_name: "Dr. Trunc Test",
+                  nmc_registration_no: "KMC/2020/8888",
+                  state_medical_council: "Karnataka Medical Council",
+                  specialty: "General / Internal Medicine",
+                  verification_status: "VERIFIED",
+                },
+              }),
+            });
+          }
+          if (url === "/api/chat/stream") {
+            return Promise.resolve(
+              new Response(ssePayload, {
+                status: 200,
+                headers: { "Content-Type": "text/event-stream" },
+              })
+            );
+          }
+          return Promise.resolve({ ok: false, status: 404 });
+        })
+      );
+
+      render(<AuthWorkspace />);
+      const input = await screen.findByPlaceholderText(
+        /ask a clinical question/i
+      );
+      fireEvent.change(input, { target: { value: "Metformin renal dose" } });
+      fireEvent.submit(input.closest("form")!);
+
+      await waitFor(() => {
+        expect(screen.getByText(/answer interrupted/i)).toBeInTheDocument();
+      });
+      expect(screen.getByText(/metformin 500 mg/i)).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });

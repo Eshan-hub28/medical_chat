@@ -1,0 +1,3 @@
+# Runtime dependencies bundled into AWS ChatStreamFunction (Lambda Web Adapter + FastAPI + Uvicorn)
+-r requirements-lambda.txt
+uvicorn>=0.34.0,<1.0.0

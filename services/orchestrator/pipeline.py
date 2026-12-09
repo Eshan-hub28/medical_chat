@@ -6,11 +6,16 @@ import json
 import os
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from .guardrails import check_input_guardrail, check_red_flags, sanitize_untrusted_text
-from .honesty_flags import check_honesty_flags
+from .honesty_flags import (
+    SentenceStreamGate,
+    check_honesty_flags,
+    extract_cited_chunk_ids,
+    gate_answer_text,
+)
 from .models import (
     ADVISORY_DISCLAIMER,
     CitationMetadata,
@@ -18,7 +23,7 @@ from .models import (
     OrchestratorResponse,
     QueryClassification,
 )
-from .retriever import HybridRetriever
+from .retriever import HybridRetriever, RetrievalResult
 
 DEFAULT_MODEL_ID = "in.anthropic.claude-haiku-4-5-20251001-v1:0"
 
@@ -69,7 +74,8 @@ _GROUNDED_SYSTEM_PROMPT = (
     "Department care (NEVER cite 911).\n"
     "8. If retrieved passages do not answer the question or lack coverage for a topic, state "
     'explicitly: "Insufficient evidence in retrieved sources."\n'
-    "9. End with a brief advisory-only clinical note."
+    "9. End with a brief advisory-only clinical note containing NO doses, strengths, units, "
+    "or lab thresholds unless explicitly cited with [<id>]."
 )
 
 
@@ -325,18 +331,23 @@ class ClinicalOrchestrator:
         retrieval = self.retriever.retrieve(request.query)
 
         # Step 5: Grounded generation (or insufficient-evidence / graceful fallback)
-        answer_text, fallback_used = self._generate_answer_sync(
+        raw_answer_text, fallback_used = self._generate_answer_sync(
             request, retrieval.citations, classification
         )
+        answer_text, gate_flags = gate_answer_text(raw_answer_text, retrieval.citations)
 
-        # Step 6: Run 3 deterministic honesty flags
-        flags = check_honesty_flags(answer_text, retrieval.citations)
+        # Step 6: Run 3 deterministic honesty flags alongside gate removals
+        flags = gate_flags + check_honesty_flags(answer_text, retrieval.citations)
+        cited_ids = extract_cited_chunk_ids(answer_text, retrieval.citations)
+        retrieved_ids = [c.chunk_id for c in retrieval.citations]
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         return OrchestratorResponse(
             answer=answer_text,
             red_flag=red_flag,
             citations=retrieval.citations,
+            cited_chunk_ids=cited_ids,
+            retrieved_chunk_ids=retrieved_ids,
             honesty_flags=flags,
             classification=classification,
             index_version=retrieval.index_version,
@@ -344,8 +355,17 @@ class ClinicalOrchestrator:
             fallback_used=fallback_used,
         )
 
-    def stream_chat(self, request: OrchestratorRequest) -> Iterator[dict[str, Any]]:
-        """Yield SSE-ready event dicts (red_flag -> token -> citations -> flags -> done)."""
+    def stream_chat(
+        self,
+        request: OrchestratorRequest,
+        *,
+        wait_for_waking: bool = False,
+        waking_max_wait_s: float = 60.0,
+        waking_interval_s: float = 5.0,
+        waking_sleep_fn: Callable[[float], Any] = time.sleep,
+        waking_clock_fn: Callable[[], float] = time.monotonic,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield SSE-ready event dicts with sentence-gated safety checks before emission."""
         started = time.perf_counter()
 
         # Step 1: SR-5 Red-Flag check (always emitted FIRST when triggered)
@@ -365,23 +385,68 @@ class ClinicalOrchestrator:
                 "data": {
                     "index_version": "guardrail-blocked",
                     "cited_chunk_ids": [],
+                    "retrieved_chunk_ids": [],
                     "honesty_flags": [],
+                    "intent": "out_of_scope",
                     "latency_ms": int((time.perf_counter() - started) * 1000),
                     "fallback_used": False,
+                    "truncated": False,
                 },
             }
             return
 
         # Step 3: Query classification
         classification = self.classify_query(request.query, request.specialty)
+        if classification.intent == "out_of_scope":
+            refusal = (
+                "Out of scope (SR-11): DocPedia answers clinician medical reference "
+                "queries grounded in approved guidelines and drug references."
+            )
+            yield {"event": "token", "data": {"text": refusal}}
+            yield {"event": "citations", "data": []}
+            yield {"event": "honesty_flags", "data": []}
+            yield {
+                "event": "done",
+                "data": {
+                    "index_version": "out-of-scope",
+                    "cited_chunk_ids": [],
+                    "retrieved_chunk_ids": [],
+                    "honesty_flags": [],
+                    "intent": classification.intent,
+                    "latency_ms": int((time.perf_counter() - started) * 1000),
+                    "fallback_used": False,
+                    "truncated": False,
+                },
+            }
+            return
 
-        # Step 4: Hybrid retrieval
-        retrieval = self.retriever.retrieve(request.query)
+        # Step 4: Hybrid retrieval (with live waking status events in stream-Lambda mode)
+        if wait_for_waking:
+            retrieval: RetrievalResult | None = None
+            for item in self.retriever.retrieve_with_waking_events(
+                request.query,
+                max_wait_s=waking_max_wait_s,
+                poll_interval_s=waking_interval_s,
+                sleep_fn=waking_sleep_fn,
+                clock_fn=waking_clock_fn,
+            ):
+                if isinstance(item, RetrievalResult):
+                    retrieval = item
+                else:
+                    yield item
+                    if item.get("event") == "error":
+                        return
+            assert retrieval is not None
+        else:
+            retrieval = self.retriever.retrieve(request.query)
+
         citations = retrieval.citations
 
-        # Step 5: Streaming Bedrock converse_stream (with fallback)
+        # Step 5: Sentence-buffered & dose-gated streaming Bedrock converse_stream
         full_chunks: list[str] = []
+        gate_flags = []
         fallback_used = False
+        truncated = False
 
         if not citations:
             msg = (
@@ -392,7 +457,9 @@ class ClinicalOrchestrator:
             yield {"event": "token", "data": {"text": msg}}
         else:
             messages = _build_grounded_messages(request, citations, classification)
-            streamed = False
+            stream_gate = SentenceStreamGate(citations)
+            emitted_any = False
+            stream_failed = False
             try:
                 client = self._get_bedrock_client()
                 response = client.converse_stream(
@@ -405,21 +472,35 @@ class ClinicalOrchestrator:
                     delta = event.get("contentBlockDelta", {}).get("delta", {})
                     token_text = delta.get("text")
                     if token_text:
-                        streamed = True
-                        full_chunks.append(token_text)
-                        yield {"event": "token", "data": {"text": token_text}}
+                        ready_text = stream_gate.feed(token_text)
+                        if ready_text:
+                            emitted_any = True
+                            full_chunks.append(ready_text)
+                            yield {"event": "token", "data": {"text": ready_text}}
+                tail_text = stream_gate.flush()
+                if tail_text:
+                    emitted_any = True
+                    full_chunks.append(tail_text)
+                    yield {"event": "token", "data": {"text": tail_text}}
+                gate_flags = list(stream_gate.flags)
             except Exception:
-                streamed = False
+                stream_failed = True
+                if emitted_any:
+                    truncated = True
+                    gate_flags = list(stream_gate.flags)
 
-            if not streamed:
+            if not emitted_any and (stream_failed or not full_chunks):
                 fallback_used = True
-                fb_text = self._fallback_answer(citations, classification)
-                full_chunks = [fb_text]
-                yield {"event": "token", "data": {"text": fb_text}}
+                fb_raw = self._fallback_answer(citations, classification)
+                fb_gated, gate_flags = gate_answer_text(fb_raw, citations)
+                full_chunks = [fb_gated]
+                yield {"event": "token", "data": {"text": fb_gated}}
 
         # Step 6: Deterministic Honesty Flags + Citations + Done
         answer_text = "".join(full_chunks)
-        flags = check_honesty_flags(answer_text, citations)
+        flags = gate_flags + check_honesty_flags(answer_text, citations)
+        cited_ids = extract_cited_chunk_ids(answer_text, citations)
+        retrieved_ids = [c.chunk_id for c in citations]
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         yield {
@@ -434,10 +515,12 @@ class ClinicalOrchestrator:
             "event": "done",
             "data": {
                 "index_version": retrieval.index_version,
-                "cited_chunk_ids": [c.chunk_id for c in citations],
+                "cited_chunk_ids": cited_ids,
+                "retrieved_chunk_ids": retrieved_ids,
                 "honesty_flags": [f.model_dump() for f in flags],
-                "classification": classification.model_dump(),
+                "intent": classification.intent,
                 "latency_ms": latency_ms,
                 "fallback_used": fallback_used,
+                "truncated": truncated,
             },
         }

@@ -165,7 +165,7 @@ def create_clinical_router() -> APIRouter:
                 sub=verified_profile.sub,
                 event_type="CLINICAL_QUERY",
                 index_version=response.index_version,
-                cited_chunk_ids=[c.chunk_id for c in response.citations],
+                cited_chunk_ids=response.cited_chunk_ids,
                 honesty_flags=[f.flag_type for f in response.honesty_flags],
                 latency_ms=response.latency_ms,
             )

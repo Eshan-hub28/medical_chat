@@ -58,19 +58,61 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
     });
   });
 
-  test('serves web via CloudFront OAC with HTTPS redirect', () => {
-    template.resourceCountIs('AWS::CloudFront::OriginAccessControl', 1);
+  test('serves web via CloudFront OAC with HTTPS redirect, default-only SPA rewrite, and /api/chat/* Function URL OAC', () => {
+    template.resourceCountIs('AWS::CloudFront::OriginAccessControl', 2);
     template.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: {
         DefaultRootObject: 'index.html',
+        CustomErrorResponses: Match.absent(),
         DefaultCacheBehavior: {
           ViewerProtocolPolicy: 'redirect-to-https',
+          FunctionAssociations: [
+            Match.objectLike({
+              EventType: 'viewer-request',
+              FunctionARN: {
+                'Fn::GetAtt': [Match.stringLikeRegexp('^SpaRewriteFunction'), 'FunctionARN'],
+              },
+            }),
+          ],
         },
+        CacheBehaviors: Match.arrayWith([
+          Match.objectLike({
+            PathPattern: '/api/chat/*',
+            AllowedMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'POST', 'DELETE'],
+            CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+            ViewerProtocolPolicy: 'redirect-to-https',
+            FunctionAssociations: Match.absent(),
+          }),
+        ]),
         Origins: Match.arrayWith([
           Match.objectLike({
             OriginAccessControlId: Match.anyValue(),
           }),
         ]),
+      },
+    });
+
+    template.hasResourceProperties('AWS::CloudFront::Function', {
+      AutoPublish: true,
+      FunctionConfig: {
+        Runtime: 'cloudfront-js-2.0',
+      },
+      FunctionCode: Match.stringLikeRegexp('lastSeg\\.indexOf\\("\\."\\) === -1'),
+    });
+
+    template.hasResourceProperties('AWS::CloudFront::OriginRequestPolicy', {
+      OriginRequestPolicyConfig: {
+        CookiesConfig: { CookieBehavior: 'none' },
+        QueryStringsConfig: { QueryStringBehavior: 'none' },
+        HeadersConfig: {
+          HeaderBehavior: 'whitelist',
+          Headers: [
+            'Content-Type',
+            'Accept',
+            'x-amz-content-sha256',
+            'X-DocPedia-Id-Token',
+          ],
+        },
       },
     });
   });
@@ -275,7 +317,10 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
     const roles = template.findResources('AWS::IAM::Role');
     for (const [logicalId, resource] of Object.entries(roles)) {
       const managedArns = resource.Properties?.ManagedPolicyArns ?? [];
-      if (logicalId.startsWith('ApiHandlerRole')) {
+      if (
+        logicalId.startsWith('ApiHandlerRole') ||
+        logicalId.startsWith('ChatStreamRole')
+      ) {
         expect({ logicalId, managedArns }).toEqual({
           logicalId,
           managedArns: [{ 'Fn::ImportValue': 'DocPediaDataApiPolicyArn' }],
@@ -324,6 +369,110 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         }),
       },
     });
+  });
+
+  test('configures ChatStreamFunction, OAC Function URL, CloudFront permissions, and ChatStreamRole IAM', () => {
+    template.hasResourceProperties('AWS::Logs::LogGroup', {
+      RetentionInDays: 30,
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Handler: 'run.sh',
+      Runtime: 'python3.12',
+      Architectures: ['x86_64'],
+      MemorySize: 1024,
+      Timeout: 120,
+      ReservedConcurrentExecutions: Match.absent(),
+      Layers: [
+        'arn:aws:lambda:ap-south-1:753240598075:layer:LambdaAdapterLayerX86:30',
+      ],
+      Environment: {
+        Variables: Match.objectLike({
+          ENVIRONMENT: 'chat-dev',
+          RETRIEVAL_BACKEND: 'aurora',
+          ENABLE_DIAGNOSIS_CDS: 'false',
+          AWS_LAMBDA_EXEC_WRAPPER: '/opt/bootstrap',
+          AWS_LWA_INVOKE_MODE: 'RESPONSE_STREAM',
+          AWS_LWA_READINESS_CHECK_PATH: '/api/chat/health',
+          PORT: '8080',
+        }),
+      },
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Url', {
+      AuthType: 'AWS_IAM',
+      InvokeMode: 'RESPONSE_STREAM',
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Permission', {
+      Action: 'lambda:InvokeFunctionUrl',
+      Principal: 'cloudfront.amazonaws.com',
+      SourceArn: {
+        'Fn::Join': [
+          '',
+          [
+            'arn:',
+            { Ref: 'AWS::Partition' },
+            ':cloudfront::',
+            { Ref: 'AWS::AccountId' },
+            ':distribution/',
+            { Ref: Match.stringLikeRegexp('^WebDistribution') },
+          ],
+        ],
+      },
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Permission', {
+      Action: 'lambda:InvokeFunction',
+      Principal: 'cloudfront.amazonaws.com',
+      InvokedViaFunctionUrl: true,
+    });
+
+    const policies = template.findResources('AWS::IAM::Policy');
+    const chatStreamPolicyEntry = Object.entries(policies).find(([, res]) => {
+      const roles = res.Properties?.Roles ?? [];
+      return roles.some(
+        (r: { Ref?: string }) =>
+          typeof r?.Ref === 'string' && r.Ref.startsWith('ChatStreamRole'),
+      );
+    });
+    expect(chatStreamPolicyEntry).toBeDefined();
+    const statements = chatStreamPolicyEntry![1].Properties.PolicyDocument.Statement;
+    expect(statements).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          Effect: 'Allow',
+          Action: 'dynamodb:GetItem',
+          Resource: {
+            'Fn::GetAtt': [expect.stringMatching(/^DoctorProfilesTable/), 'Arn'],
+          },
+        }),
+        expect.objectContaining({
+          Effect: 'Allow',
+          Action: 'dynamodb:PutItem',
+          Resource: {
+            'Fn::GetAtt': [expect.stringMatching(/^AuthAuditTable/), 'Arn'],
+          },
+        }),
+        expect.objectContaining({
+          Effect: 'Allow',
+          Action: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
+          Resource: [
+            'arn:aws:bedrock:ap-south-1:718205845785:inference-profile/in.anthropic.claude-haiku-4-5-20251001-v1:0',
+            'arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+            'arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+            'arn:aws:bedrock:ap-south-1::foundation-model/amazon.titan-embed-text-v2:0',
+          ],
+        }),
+      ]),
+    );
+    // Zero Cognito permissions on ChatStreamRole
+    for (const stmt of statements) {
+      const actions: string[] = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
+      for (const action of actions) {
+        expect(action).not.toMatch(/^cognito-idp:/);
+      }
+    }
   });
 
   test('exposes required stack outputs for CloudFront, HTTP API, and Cognito', () => {

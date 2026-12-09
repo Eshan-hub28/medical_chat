@@ -83,6 +83,7 @@ def create_app(
     def _handle_api_json_error(_request: Request, exc: ApiJsonError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.payload)
 
+    application.state.auth_token_header = "Authorization"
     application.state.auth_repository = repository or build_repository(resolved_settings)
     application.state.cognito_group_sync = group_sync or build_group_sync(resolved_settings)
     application.state.clinical_orchestrator = orchestrator or build_default_orchestrator(

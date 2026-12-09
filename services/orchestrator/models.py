@@ -36,6 +36,7 @@ class HonestyFlag(BaseModel):
         "unsupported_claim",
         "evidence_conflict",
         "guideline_origin_mismatch",
+        "uncited_dose_removed",
     ]
     sentence_index: int | None = None
     sentence: str
@@ -82,6 +83,8 @@ class OrchestratorResponse(BaseModel):
     answer: str
     red_flag: RedFlagAlert = Field(default_factory=RedFlagAlert)
     citations: list[CitationMetadata] = Field(default_factory=list)
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    retrieved_chunk_ids: list[str] = Field(default_factory=list)
     honesty_flags: list[HonestyFlag] = Field(default_factory=list)
     classification: QueryClassification = Field(default_factory=QueryClassification)
     index_version: str = "pgvector-v1"

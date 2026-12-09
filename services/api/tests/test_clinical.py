@@ -249,7 +249,8 @@ def test_clinical_chat_json_flags_uncited_claim_and_fake_icmr_origin(tmp_path: P
     ]
     bad_answer = (
         "Indian guidelines from ICMR recommend dual therapy [c_who_1]. "
-        "Vancomycin 15 mg/kg should be started empirically without cultures."
+        "Vancomycin 15 mg/kg should be started empirically without cultures. "
+        "Azithromycin should be started empirically without cultures."
     )
     client, repo, sub = _seed_verified_doctor(
         tmp_path,
@@ -267,10 +268,15 @@ def test_clinical_chat_json_flags_uncited_claim_and_fake_icmr_origin(tmp_path: P
     flag_types = {f["flag_type"] for f in data["honesty_flags"]}
     assert "guideline_origin_mismatch" in flag_types
     assert "unsupported_claim" in flag_types
+    assert "uncited_dose_removed" in flag_types
 
     audits = repo.list_clinical_audit_events(sub)
     assert len(audits) == 1
-    assert set(audits[0].honesty_flags) == {"guideline_origin_mismatch", "unsupported_claim"}
+    assert set(audits[0].honesty_flags) == {
+        "guideline_origin_mismatch",
+        "unsupported_claim",
+        "uncited_dose_removed",
+    }
 
 
 def test_clinical_chat_accepts_frontend_follow_up_payload_with_patient_context_and_long_history(

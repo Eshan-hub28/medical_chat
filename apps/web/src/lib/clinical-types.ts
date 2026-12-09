@@ -37,7 +37,8 @@ export interface CitationMetadata {
 export type HonestyFlagType =
   | "unsupported_claim"
   | "evidence_conflict"
-  | "guideline_origin_mismatch";
+  | "guideline_origin_mismatch"
+  | "uncited_dose_removed";
 
 export interface HonestyFlag {
   flag_type: HonestyFlagType;
@@ -91,7 +92,9 @@ export interface ChatMessage {
   honestyFlags?: HonestyFlag[];
   indexVersion?: string;
   fallbackUsed?: boolean;
+  truncated?: boolean;
   isStreaming?: boolean;
+  wakingElapsedSeconds?: number | null;
   feedback?: MessageFeedback | null;
 }
 

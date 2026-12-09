@@ -97,6 +97,8 @@ function honestyBadgeLabel(flagType: HonestyFlagType): string {
       return "Evidence Conflict";
     case "guideline_origin_mismatch":
       return "Guideline Origin Mismatch";
+    case "uncited_dose_removed":
+      return "Uncited Dose Removed";
   }
 }
 
@@ -213,6 +215,12 @@ export function ClinicalChat({
         sessionHistory: priorHistory,
         patientContext,
         callbacks: {
+          onWaking: (waking) => {
+            updateMessage(convId, assistantMsgId, (prev) => ({
+              ...prev,
+              wakingElapsedSeconds: waking.elapsed_s,
+            }));
+          },
           onRedFlag: (alert) => {
             updateMessage(convId, assistantMsgId, (prev) => ({
               ...prev,
@@ -222,7 +230,16 @@ export function ClinicalChat({
           onToken: (token) => {
             updateMessage(convId, assistantMsgId, (prev) => ({
               ...prev,
+              wakingElapsedSeconds: null,
               content: prev.content + token,
+            }));
+          },
+          onReplaceText: (text) => {
+            updateMessage(convId, assistantMsgId, (prev) => ({
+              ...prev,
+              wakingElapsedSeconds: null,
+              content: text,
+              truncated: false,
             }));
           },
           onCitations: (citations) => {
@@ -241,8 +258,10 @@ export function ClinicalChat({
             updateMessage(convId, assistantMsgId, (prev) => ({
               ...prev,
               isStreaming: false,
+              wakingElapsedSeconds: null,
               indexVersion: meta.index_version,
               fallbackUsed: meta.fallback_used,
+              truncated: Boolean(meta.truncated),
             }));
           },
         },
@@ -432,12 +451,26 @@ export function ClinicalChat({
                       >
                         {linkifyCitations(msg.content, msg.citations)}
                       </Markdown>
+                    ) : msg.isStreaming && msg.wakingElapsedSeconds != null ? (
+                      <p className="text-xs font-medium text-amber-800">
+                        Knowledge base is waking up... ({msg.wakingElapsedSeconds}s)
+                      </p>
                     ) : (
                       <p className="text-xs text-muted-foreground">
                         Retrieving cited evidence and streaming clinical response...
                       </p>
                     )}
                   </div>
+
+                  {msg.truncated ? (
+                    <p
+                      role="status"
+                      className="rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-900"
+                    >
+                      Answer interrupted — partial response shown. Please retry for a
+                      complete response.
+                    </p>
+                  ) : null}
 
                   {msg.honestyFlags && msg.honestyFlags.length > 0 ? (() => {
                     const { groups, dedupedItems } = groupHonestyFlags(

@@ -351,6 +351,11 @@ def _is_database_resuming_error(exc: Exception) -> bool:
     )
 
 
+def is_database_resuming_error(exc: Exception) -> bool:
+    """Return True if an exception indicates Aurora is resuming from 0 ACU."""
+    return _is_database_resuming_error(exc)
+
+
 class RetrievalBackend(Protocol):
     """Protocol implemented by both LocalBackend and AuroraBackend."""
 
@@ -363,6 +368,7 @@ class RetrievalBackend(Protocol):
         k: int,
         *,
         n_candidates: int | None = None,
+        retry_delays: Sequence[float] | None = None,
     ) -> list[Candidate]: ...
 
 
@@ -380,6 +386,7 @@ class LocalBackend:
         k: int,
         *,
         n_candidates: int | None = None,
+        retry_delays: Sequence[float] | None = None,
     ) -> list[Candidate]:
         if k <= 0:
             return []
@@ -434,6 +441,7 @@ class AuroraBackend:
         k: int,
         *,
         n_candidates: int | None = None,
+        retry_delays: Sequence[float] | None = None,
     ) -> list[Candidate]:
         if k <= 0:
             return []
@@ -449,6 +457,11 @@ class AuroraBackend:
             _data_api_param("require_prod", self.config.require_prod),
         ]
 
+        delays = (
+            self._retry_delays
+            if retry_delays is None
+            else tuple(float(d) for d in retry_delays)
+        )
         started = self._clock_fn()
         attempt = 0
         while True:
@@ -464,13 +477,13 @@ class AuroraBackend:
             except Exception as exc:
                 if not _is_database_resuming_error(exc):
                     raise
-                if attempt >= len(self._retry_delays):
+                if attempt >= len(delays):
                     raise KnowledgeBaseWaking() from exc
                 elapsed = self._clock_fn() - started
                 remaining = self._max_resume_wait_s - elapsed
                 if remaining <= 0:
                     raise KnowledgeBaseWaking() from exc
-                delay = min(self._retry_delays[attempt], remaining)
+                delay = min(delays[attempt], remaining)
                 attempt += 1
                 self._sleep_fn(delay)
 

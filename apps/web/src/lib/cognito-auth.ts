@@ -414,22 +414,54 @@ export async function ensureFreshTokens(
   return ctx.tokens;
 }
 
+export interface AuthorizedFetchOptions {
+  tokenHeader?: string;
+  includeContentSha256?: boolean;
+}
+
+async function computeSha256Hex(payload: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(payload.byteLength);
+  copy.set(payload);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export async function authorizedFetch(
   url: string,
   init: RequestInit,
-  auth: string | CognitoSessionContext
+  auth: string | CognitoSessionContext,
+  options?: AuthorizedFetchOptions
 ): Promise<Response> {
+  const headerName = options?.tokenHeader?.trim() || "Authorization";
+  const isCustomHeader = headerName.toLowerCase() !== "authorization";
+
+  let preparedBody: BodyInit | null | undefined = init.body;
+  let payloadSha256Hex: string | null = null;
+  if (options?.includeContentSha256 && typeof init.body === "string") {
+    const bodyBytes = new TextEncoder().encode(init.body);
+    preparedBody = bodyBytes;
+    payloadSha256Hex = await computeSha256Hex(bodyBytes);
+  }
+
   const buildHeaders = (idToken: string): Headers => {
     const headers = new Headers(init.headers);
-    if (typeof init.body === "string" && !headers.has("Content-Type")) {
+    if ((typeof init.body === "string" || preparedBody instanceof Uint8Array) && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    headers.set("Authorization", `Bearer ${idToken}`);
+    if (isCustomHeader) {
+      headers.delete("Authorization");
+      headers.set(headerName, idToken);
+    } else {
+      headers.set("Authorization", `Bearer ${idToken}`);
+    }
+    if (payloadSha256Hex) {
+      headers.set("x-amz-content-sha256", payloadSha256Hex);
+    }
     return headers;
   };
 
   if (typeof auth === "string") {
-    return fetch(url, { ...init, headers: buildHeaders(auth) });
+    return fetch(url, { ...init, body: preparedBody, headers: buildHeaders(auth) });
   }
 
   const activeTokens = await ensureFreshTokens(auth);
@@ -439,6 +471,7 @@ export async function authorizedFetch(
 
   const res = await fetch(url, {
     ...init,
+    body: preparedBody,
     headers: buildHeaders(activeTokens.idToken),
   });
 
@@ -460,6 +493,7 @@ export async function authorizedFetch(
       if (refreshed) {
         return fetch(url, {
           ...init,
+          body: preparedBody,
           headers: buildHeaders(refreshed.idToken),
         });
       }

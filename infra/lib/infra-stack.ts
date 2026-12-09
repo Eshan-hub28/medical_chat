@@ -142,6 +142,9 @@ export class InfraStack extends cdk.Stack {
     const bedrockFastModelId = 'in.anthropic.claude-haiku-4-5-20251001-v1:0';
     const bedrockAnswerModelId = 'in.anthropic.claude-haiku-4-5-20251001-v1:0';
     const bedrockEmbeddingModelId = 'amazon.titan-embed-text-v2:0';
+    const lambdaAdapterLayerArn =
+      'arn:aws:lambda:ap-south-1:753240598075:layer:LambdaAdapterLayerX86:30';
+    const chatStreamReservedConcurrency: number | undefined = undefined;
 
     // 1. Private S3 bucket for static Next.js export (apps/web/out)
     const webBucket = new s3.Bucket(this, 'WebBucket', {
@@ -153,6 +156,25 @@ export class InfraStack extends cdk.Stack {
     });
 
     // 2. CloudFront distribution with Origin Access Control (OAC)
+    // Rewrite extensionless SPA routes to /index.html on the default S3 behavior ONLY
+    // (distribution-wide errorResponses would hijack 403/404 from /api/chat/*).
+    const spaRewriteFunction = new cloudfront.Function(this, 'SpaRewriteFunction', {
+      comment: 'Rewrite extensionless SPA paths to /index.html on default S3 behavior',
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+      code: cloudfront.FunctionCode.fromInline([
+        'function handler(event) {',
+        '  var request = event.request;',
+        '  var uri = request.uri || "/";',
+        '  var lastSlash = uri.lastIndexOf("/");',
+        '  var lastSeg = lastSlash >= 0 ? uri.slice(lastSlash + 1) : uri;',
+        '  if (lastSeg === "" || lastSeg.indexOf(".") === -1) {',
+        '    request.uri = "/index.html";',
+        '  }',
+        '  return request;',
+        '}',
+      ].join('\n')),
+    });
+
     // Note: minimumProtocolVersion (TLSv1.2_2021) is applied once a custom ACM certificate is attached.
     const distribution = new cloudfront.Distribution(this, 'WebDistribution', {
       comment: 'DocPedia chat-dev web workspace (static export)',
@@ -162,21 +184,13 @@ export class InfraStack extends cdk.Stack {
         origin: origins.S3BucketOrigin.withOriginAccessControl(webBucket),
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        functionAssociations: [
+          {
+            function: spaRewriteFunction,
+            eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+          },
+        ],
       },
-      errorResponses: [
-        {
-          httpStatus: 403,
-          responseHttpStatus: 200,
-          responsePagePath: '/index.html',
-          ttl: cdk.Duration.minutes(1),
-        },
-        {
-          httpStatus: 404,
-          responseHttpStatus: 200,
-          responsePagePath: '/index.html',
-          ttl: cdk.Duration.minutes(1),
-        },
-      ],
     });
 
     const cloudFrontOriginUrl = `https://${distribution.distributionDomainName}`;
@@ -247,11 +261,11 @@ export class InfraStack extends cdk.Stack {
           cognito.OAuthScope.EMAIL,
           cognito.OAuthScope.PROFILE,
         ],
-        callbackUrls: [
-          `${cloudFrontOriginUrl}/auth/callback`,
-          `${localWebOriginUrl}/auth/callback`,
-        ],
-        logoutUrls: [cloudFrontOriginUrl, localWebOriginUrl],
+        // CloudFront callback/logout URLs were removed to break a CDK dependency cycle
+        // (decision D-031); hosted-UI login from the CloudFront site is unsupported
+        // until a fixed custom domain exists.
+        callbackUrls: [`${localWebOriginUrl}/auth/callback`],
+        logoutUrls: [localWebOriginUrl],
       },
       preventUserExistenceErrors: true,
     });
@@ -410,6 +424,170 @@ export class InfraStack extends cdk.Stack {
       },
     });
 
+    // 5b. Dedicated response-streaming chat Lambda (Lambda Web Adapter + Function URL + OAC)
+    const chatStreamLogGroup = new logs.LogGroup(this, 'ChatStreamLogGroup', {
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    const chatStreamRole = new iam.Role(this, 'ChatStreamRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: 'Least-privilege execution role for DocPedia ChatStreamFunction',
+    });
+    chatStreamLogGroup.grantWrite(chatStreamRole);
+    chatStreamRole.addManagedPolicy(
+      iam.ManagedPolicy.fromManagedPolicyArn(
+        this,
+        'ChatStreamDataApiPolicy',
+        cdk.Fn.importValue('DocPediaDataApiPolicyArn'),
+      ),
+    );
+
+    chatStreamRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:GetItem'],
+        resources: [doctorProfilesTable.tableArn],
+      }),
+    );
+
+    chatStreamRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['dynamodb:PutItem'],
+        resources: [authAuditTable.tableArn],
+      }),
+    );
+
+    chatStreamRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [
+          'bedrock:InvokeModel',
+          'bedrock:InvokeModelWithResponseStream',
+        ],
+        resources: [
+          `arn:aws:bedrock:ap-south-1:${this.account}:inference-profile/${bedrockAnswerModelId}`,
+          'arn:aws:bedrock:ap-south-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+          'arn:aws:bedrock:ap-south-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0',
+          `arn:aws:bedrock:ap-south-1::foundation-model/${bedrockEmbeddingModelId}`,
+        ],
+      }),
+    );
+
+    const chatStreamLambda = new lambda.Function(this, 'ChatStreamFunction', {
+      runtime: lambda.Runtime.PYTHON_3_12,
+      architecture: lambda.Architecture.X86_64,
+      handler: 'run.sh',
+      role: chatStreamRole,
+      logGroup: chatStreamLogGroup,
+      timeout: cdk.Duration.seconds(120),
+      memorySize: 1024,
+      reservedConcurrentExecutions: chatStreamReservedConcurrency,
+      layers: [
+        lambda.LayerVersion.fromLayerVersionArn(
+          this,
+          'LambdaWebAdapterLayer',
+          lambdaAdapterLayerArn,
+        ),
+      ],
+      description: 'DocPedia FastAPI streaming chat Lambda via Lambda Web Adapter',
+      code: lambda.Code.fromAsset(path.join(__dirname, '../../services'), {
+        exclude: [
+          '.venv',
+          '**/.venv',
+          '**/.venv/**',
+          'ingestion',
+          'ingestion/**',
+          '__pycache__',
+          '**/__pycache__',
+          '.pytest_cache',
+          '**/.pytest_cache',
+          '.ruff_cache',
+          '**/.ruff_cache',
+          'tests',
+          '**/tests',
+          '*.egg-info',
+          '**/*.egg-info',
+          '*.db',
+          '**/*.db',
+        ],
+        bundling: {
+          image: cdk.DockerImage.fromRegistry(
+            'public.ecr.aws/sam/build-python3.12:latest',
+          ),
+          platform: 'linux/amd64',
+          command: [
+            'bash',
+            '-c',
+            [
+              'pip install --no-cache-dir -r api/requirements-stream.txt -t /asset-output',
+              'mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator /asset-output/orchestrator/retrieval',
+              'cp api/app/*.py /asset-output/app/',
+              'cp tools/*.py /asset-output/tools/',
+              'cp orchestrator/*.py /asset-output/orchestrator/',
+              'cp orchestrator/retrieval/*.py /asset-output/orchestrator/retrieval/',
+              "printf '#!/bin/sh\\nexec python -m uvicorn app.stream_main:app --host 0.0.0.0 --port \"${PORT:-8080}\"\\n' > /asset-output/run.sh",
+              'chmod +x /asset-output/run.sh',
+            ].join(' && '),
+          ],
+        },
+      }),
+      environment: {
+        ENVIRONMENT: 'chat-dev',
+        RETRIEVAL_BACKEND: 'aurora',
+        DB_CLUSTER_ARN: cdk.Fn.importValue('DocPediaDataClusterArn'),
+        DB_SECRET_ARN: cdk.Fn.importValue('DocPediaDataSecretArn'),
+        DB_NAME: cdk.Fn.importValue('DocPediaDataDbName'),
+        ENABLE_DIAGNOSIS_CDS: 'false',
+        BEDROCK_FAST_MODEL_ID: bedrockFastModelId,
+        BEDROCK_ANSWER_MODEL_ID: bedrockAnswerModelId,
+        BEDROCK_EMBEDDING_MODEL_ID: bedrockEmbeddingModelId,
+        COGNITO_USER_POOL_ID: userPool.userPoolId,
+        COGNITO_CLIENT_ID: userPoolClient.userPoolClientId,
+        DOCTOR_PROFILES_TABLE: doctorProfilesTable.tableName,
+        AUTH_AUDIT_TABLE: authAuditTable.tableName,
+        AWS_LAMBDA_EXEC_WRAPPER: '/opt/bootstrap',
+        AWS_LWA_INVOKE_MODE: 'RESPONSE_STREAM',
+        AWS_LWA_READINESS_CHECK_PATH: '/api/chat/health',
+        PORT: '8080',
+      },
+    });
+
+    const chatStreamUrl = chatStreamLambda.addFunctionUrl({
+      authType: lambda.FunctionUrlAuthType.AWS_IAM,
+      invokeMode: lambda.InvokeMode.RESPONSE_STREAM,
+    });
+
+    const chatStreamOriginRequestPolicy = new cloudfront.OriginRequestPolicy(
+      this,
+      'ChatStreamOriginRequestPolicy',
+      {
+        comment: 'Forward only required headers for OAC SigV4 streaming chat POSTs',
+        cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
+        queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.none(),
+        headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
+          'Content-Type',
+          'Accept',
+          'x-amz-content-sha256',
+          'X-DocPedia-Id-Token',
+        ),
+      },
+    );
+
+    distribution.addBehavior(
+      '/api/chat/*',
+      origins.FunctionUrlOrigin.withOriginAccessControl(chatStreamUrl, {
+        readTimeout: cdk.Duration.seconds(60),
+      }),
+      {
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+        originRequestPolicy: chatStreamOriginRequestPolicy,
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      },
+    );
+
     // 6. Amazon API Gateway HTTP API with Cognito JWT Authorizer
     const httpApi = new apigwv2.HttpApi(this, 'DocPediaHttpApi', {
       apiName: 'docpedia-chat-dev-http-api',
@@ -532,6 +710,11 @@ export class InfraStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'CognitoClientId', {
       value: userPoolClient.userPoolClientId,
       description: 'DocPedia chat-dev Cognito SPA App Client ID (PKCE, no secret)',
+    });
+
+    new cdk.CfnOutput(this, 'ChatStreamFunctionUrl', {
+      value: chatStreamUrl.url,
+      description: 'DocPedia ChatStreamFunction IAM-protected URL (CloudFront OAC only)',
     });
   }
 }

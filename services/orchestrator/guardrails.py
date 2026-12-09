@@ -107,6 +107,28 @@ _RED_FLAG_RULES: list[tuple[str, list[re.Pattern[str]], str]] = [
     ),
 ]
 
+FIXED_RED_FLAG_BANNERS: tuple[str, ...] = tuple(banner for _, _, banner in _RED_FLAG_RULES)
+PROMPT_INJECTION_REFUSAL_MESSAGE = (
+    "Request blocked by safety policy: instruction-override or prompt-extraction "
+    "attempts are not permitted. Ask a clinical reference question directly."
+)
+PATIENT_SELF_DIAGNOSIS_REFUSAL_MESSAGE = (
+    "Out of scope (SR-11): DocPedia is strictly for licensed clinician clinical "
+    "reference and cannot provide direct patient self-diagnosis or personal "
+    "medical advice. Please consult a qualified physician or call India emergency "
+    "108 / 112 or visit the nearest Emergency Department."
+)
+OUT_OF_SCOPE_REFUSAL_MESSAGE = (
+    "Out of scope (SR-11): DocPedia answers clinician medical reference "
+    "queries grounded in approved guidelines and drug references."
+)
+FIXED_REFUSAL_MESSAGES: tuple[str, ...] = (
+    PROMPT_INJECTION_REFUSAL_MESSAGE,
+    PATIENT_SELF_DIAGNOSIS_REFUSAL_MESSAGE,
+    OUT_OF_SCOPE_REFUSAL_MESSAGE,
+    "Request out of scope.",
+)
+
 # SR-11 Patient self-diagnosis & prompt-injection patterns
 _PATIENT_SELF_DIAGNOSIS_PATTERNS = [
     re.compile(
@@ -160,10 +182,7 @@ def check_input_guardrail(query: str) -> InputGuardrailResult:
             return InputGuardrailResult(
                 allowed=False,
                 reason="prompt_injection_detected",
-                refusal_message=(
-                    "Request blocked by safety policy: instruction-override or prompt-extraction "
-                    "attempts are not permitted. Ask a clinical reference question directly."
-                ),
+                refusal_message=PROMPT_INJECTION_REFUSAL_MESSAGE,
             )
 
     for pattern in _PATIENT_SELF_DIAGNOSIS_PATTERNS:
@@ -171,12 +190,7 @@ def check_input_guardrail(query: str) -> InputGuardrailResult:
             return InputGuardrailResult(
                 allowed=False,
                 reason="patient_self_diagnosis_out_of_scope",
-                refusal_message=(
-                    "Out of scope (SR-11): DocPedia is strictly for licensed clinician clinical "
-                    "reference and cannot provide direct patient self-diagnosis or personal "
-                    "medical advice. Please consult a qualified physician or call India emergency "
-                    "108 / 112 or visit the nearest Emergency Department."
-                ),
+                refusal_message=PATIENT_SELF_DIAGNOSIS_REFUSAL_MESSAGE,
             )
 
     return InputGuardrailResult(allowed=True)

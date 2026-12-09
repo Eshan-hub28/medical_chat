@@ -8,14 +8,11 @@ from typing import Annotated, Any
 
 import jwt
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError, PyJWKClient
 
 from app.config import Settings, get_settings
 from app.models import DoctorIdentity, DoctorProfile
 from app.repository import DoctorAuthRepository
-
-_bearer_scheme = HTTPBearer(auto_error=False)
 
 
 class ApiJsonError(Exception):
@@ -127,17 +124,41 @@ def get_repository(request: Request) -> DoctorAuthRepository:
     return request.app.state.auth_repository
 
 
-def get_current_doctor(
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer_scheme)],
-    cfg: Annotated[Settings, Depends(get_settings)],
-) -> DoctorIdentity:
-    """Extract and cryptographically verify the authenticated user from Bearer ID JWT."""
-    if credentials is None or credentials.scheme.lower() != "bearer":
+def _extract_id_token(request: Request, header_name: str = "Authorization") -> str:
+    """Read raw Cognito ID JWT from the configured header, ignoring all other headers."""
+    raw = request.headers.get(header_name)
+    if not raw:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
         )
-    claims = decode_cognito_jwt(credentials.credentials, cfg)
+    if header_name.lower() == "authorization":
+        scheme, _, token = raw.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication required",
+            )
+        return token.strip()
+    token = raw.strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required",
+        )
+    return token
+
+
+def get_current_doctor(
+    request: Request,
+    cfg: Annotated[Settings, Depends(get_settings)],
+) -> DoctorIdentity:
+    """Extract and cryptographically verify the authenticated user from ID JWT."""
+    header_name = getattr(request.app.state, "auth_token_header", "Authorization")
+    token = _extract_id_token(request, header_name)
+    claims = decode_cognito_jwt(token, cfg)
     return claims_to_identity(claims)
 
 

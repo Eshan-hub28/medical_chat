@@ -1,7 +1,13 @@
 """DocPedia clinical orchestrator, guardrails, retriever, and honesty flags."""
 
 from .guardrails import check_input_guardrail, check_red_flags
-from .honesty_flags import INDIAN_GUIDELINE_ORGS, check_honesty_flags
+from .honesty_flags import (
+    INDIAN_GUIDELINE_ORGS,
+    SentenceStreamGate,
+    check_honesty_flags,
+    extract_cited_chunk_ids,
+    gate_answer_text,
+)
 from .models import (
     CitationMetadata,
     HonestyFlag,
@@ -25,7 +31,10 @@ __all__ = [
     "OrchestratorResponse",
     "QueryClassification",
     "RedFlagAlert",
+    "SentenceStreamGate",
     "check_honesty_flags",
     "check_input_guardrail",
     "check_red_flags",
+    "extract_cited_chunk_ids",
+    "gate_answer_text",
 ]

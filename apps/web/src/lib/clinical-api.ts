@@ -1,7 +1,9 @@
 import {
   authorizedFetch,
+  type AuthorizedFetchOptions,
   type CognitoSessionContext,
 } from "@/lib/cognito-auth";
+import { isLocalhostOrigin } from "@/lib/runtime-config";
 import type {
   CalculatorInfo,
   CalculatorOutput,
@@ -15,14 +17,17 @@ import type {
 } from "@/lib/clinical-types";
 
 export interface StreamCallbacks {
+  onWaking?: (status: { state: string; elapsed_s: number }) => void;
   onRedFlag?: (alert: RedFlagAlert) => void;
   onToken?: (text: string) => void;
+  onReplaceText?: (text: string) => void;
   onCitations?: (citations: CitationMetadata[]) => void;
   onHonestyFlags?: (flags: HonestyFlag[]) => void;
   onDone?: (meta: {
     index_version: string;
     fallback_used: boolean;
     latency_ms: number;
+    truncated?: boolean;
   }) => void;
 }
 
@@ -147,6 +152,13 @@ export async function submitDoctorDecision(
   return (await res.json()) as ReviewerDoctorProfile;
 }
 
+class StreamTerminalError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "StreamTerminalError";
+  }
+}
+
 function dispatchSseBlock(block: string, cb: StreamCallbacks): void {
   let eventName = "";
   const dataLines: string[] = [];
@@ -162,6 +174,20 @@ function dispatchSseBlock(block: string, cb: StreamCallbacks): void {
   }
   const data = JSON.parse(dataLines.join("\n"));
   switch (eventName) {
+    case "status":
+      if (data?.state === "waking") {
+        cb.onWaking?.({
+          state: "waking",
+          elapsed_s: Number(data?.elapsed_s ?? 0),
+        });
+      }
+      break;
+    case "error":
+      throw new StreamTerminalError(
+        data?.error === "knowledge_base_waking"
+          ? "Knowledge base is still waking up. Please retry in a few seconds."
+          : String(data?.error ?? "Clinical stream failed")
+      );
     case "red_flag":
       cb.onRedFlag?.(data as RedFlagAlert);
       break;
@@ -181,17 +207,26 @@ function dispatchSseBlock(block: string, cb: StreamCallbacks): void {
         index_version: String(data?.index_version ?? "pgvector-v1"),
         fallback_used: Boolean(data?.fallback_used),
         latency_ms: Number(data?.latency_ms ?? 0),
+        truncated: Boolean(data?.truncated),
       });
       break;
   }
 }
 
-function applyJsonResponse(res: OrchestratorResponse, cb: StreamCallbacks): void {
+function applyJsonResponse(
+  res: OrchestratorResponse,
+  cb: StreamCallbacks,
+  replaceExisting = false
+): void {
   if (res.red_flag?.detected) {
     cb.onRedFlag?.(res.red_flag);
   }
   if (res.answer) {
-    cb.onToken?.(res.answer);
+    if (replaceExisting && cb.onReplaceText) {
+      cb.onReplaceText(res.answer);
+    } else {
+      cb.onToken?.(res.answer);
+    }
   }
   cb.onCitations?.(res.citations ?? []);
   cb.onHonestyFlags?.(res.honesty_flags ?? []);
@@ -199,6 +234,7 @@ function applyJsonResponse(res: OrchestratorResponse, cb: StreamCallbacks): void
     index_version: res.index_version ?? "pgvector-v1",
     fallback_used: Boolean(res.fallback_used),
     latency_ms: Number(res.latency_ms ?? 0),
+    truncated: false,
   });
 }
 
@@ -251,19 +287,31 @@ export async function streamClinicalChat(params: {
       throw new Error(await formatHttpError(fallbackRes, "Clinical chat request failed"));
     }
     const payload = (await fallbackRes.json()) as OrchestratorResponse;
-    applyJsonResponse(payload, params.callbacks);
+    applyJsonResponse(payload, params.callbacks, true);
   };
+
+  const useCloudStream = !isLocalhostOrigin();
+  const streamUrl = useCloudStream
+    ? "/api/chat/stream"
+    : `${params.apiUrl}/clinical/chat`;
+  const streamHeaders: Record<string, string> = useCloudStream
+    ? { "Content-Type": "application/json", Accept: "text/event-stream" }
+    : jsonContentHeaders();
+  const streamAuthOptions: AuthorizedFetchOptions | undefined = useCloudStream
+    ? { tokenHeader: "X-DocPedia-Id-Token", includeContentSha256: true }
+    : undefined;
 
   let res: Response;
   try {
     res = await authorizedFetch(
-      `${params.apiUrl}/clinical/chat`,
+      streamUrl,
       {
         method: "POST",
-        headers: jsonContentHeaders(),
+        headers: streamHeaders,
         body: requestBody(true),
       },
-      params.auth
+      params.auth,
+      streamAuthOptions
     );
   } catch {
     await runJsonFallback();
@@ -313,7 +361,10 @@ export async function streamClinicalChat(params: {
     if (buffer.trim()) {
       dispatchSseBlock(buffer, params.callbacks);
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof StreamTerminalError) {
+      throw err;
+    }
     await runJsonFallback();
   }
 }

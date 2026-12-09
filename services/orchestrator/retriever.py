@@ -8,20 +8,23 @@ import math
 import os
 import re
 import sys
+import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from .models import CitationMetadata
 from .retrieval import (
     DEFAULT_LOCAL_DATABASE_URL,
+    AuroraBackend,
     Candidate,
     KnowledgeBaseWaking,
     RetrievalBackend,
     RetrievalConfig,
     RetrievalConfigError,
     build_backend,
+    is_database_resuming_error,
     resolve_database_url,
 )
 from .retrieval import (
@@ -264,3 +267,90 @@ class HybridRetriever:
             "pgvector-v1",
         )
         return candidates, index_version
+
+    def retrieve_with_waking_events(
+        self,
+        query: str,
+        *,
+        max_wait_s: float = 60.0,
+        poll_interval_s: float = 5.0,
+        sleep_fn: Callable[[float], Any] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> Iterator[dict[str, Any] | RetrievalResult]:
+        """Yield SSE `status` events while Aurora wakes (up to 60s), then `RetrievalResult`."""
+        embedding: list[float] | None = None
+        if self._candidate_fetcher is None:
+            if self._backend is None:
+                self._backend = self._build_configured_backend()
+            embedding = embed_query_titan(
+                query,
+                region_name=self.aws_region,
+                model_id=self.embedding_model_id,
+                bedrock_client=self._bedrock_client,
+            )
+
+        started = clock_fn()
+        while True:
+            try:
+                if self._candidate_fetcher is not None:
+                    raw_candidates, index_version = self._candidate_fetcher(
+                        query, self.candidate_limit
+                    )
+                else:
+                    assert self._backend is not None and embedding is not None
+                    if isinstance(self._backend, AuroraBackend):
+                        rows = self._backend.search(
+                            query,
+                            embedding,
+                            self.candidate_limit,
+                            retry_delays=(),
+                        )
+                    else:
+                        rows = retrieval_search(
+                            query,
+                            embedding,
+                            self.candidate_limit,
+                            backend=self._backend,
+                        )
+                    raw_candidates = [candidate_to_citation(c) for c in rows]
+                    index_version = next(
+                        (c.index_version for c in rows if c.index_version),
+                        "pgvector-v1",
+                    )
+                selected = diversify_and_order_citations(
+                    raw_candidates,
+                    final_limit=self.final_limit,
+                    max_per_source_org=self.max_per_source_org,
+                )
+                yield RetrievalResult(
+                    citations=selected,
+                    index_version=index_version,
+                    db_available=True,
+                )
+                return
+            except RetrievalConfigError:
+                raise
+            except Exception as exc:
+                if not isinstance(exc, KnowledgeBaseWaking) and not is_database_resuming_error(
+                    exc
+                ):
+                    yield RetrievalResult(
+                        citations=[],
+                        index_version="unavailable",
+                        db_available=False,
+                        error=str(exc),
+                    )
+                    return
+
+                elapsed = clock_fn() - started
+                if elapsed >= max_wait_s:
+                    yield {"event": "error", "data": {"error": "knowledge_base_waking"}}
+                    return
+                yield {
+                    "event": "status",
+                    "data": {"state": "waking", "elapsed_s": int(elapsed)},
+                }
+                remaining = max_wait_s - elapsed
+                wait_s = min(poll_interval_s, remaining)
+                if wait_s > 0:
+                    sleep_fn(wait_s)
