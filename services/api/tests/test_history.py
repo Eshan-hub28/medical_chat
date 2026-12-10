@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import boto3  # type: ignore[import-not-found, import-untyped]
 from fastapi.testclient import TestClient
+from moto import mock_aws  # type: ignore[import-not-found, import-untyped]
 
 from app.auth import get_current_doctor
 from app.config import Settings
@@ -24,7 +27,7 @@ from app.history_store import (
 )
 from app.main import create_app
 from app.models import DoctorIdentity
-from app.repository import SqliteDoctorAuthRepository
+from app.repository import DynamoDoctorAuthRepository, SqliteDoctorAuthRepository
 from app.stream_main import create_stream_app
 
 _SERVICES_ROOT = Path(__file__).resolve().parents[2]
@@ -657,3 +660,372 @@ def test_json_path_stores_citations_without_passage_text(tmp_path: Path) -> None
     assert cites[0]["license"] == "Public Domain"
     assert "text" not in cites[0]
     assert "SECRET_PASSAGE_TEXT_NEVER_STORED" not in str(detail)
+
+
+_DYNAMODB_RESERVED_WORDS = frozenset(
+    {
+        "sub",
+        "name",
+        "status",
+        "data",
+        "count",
+        "size",
+        "year",
+        "section",
+        "source",
+        "timestamp",
+        "ttl",
+        "date",
+        "comment",
+        "value",
+        "key",
+        "user",
+        "role",
+        "title",
+        "type",
+        "text",
+        "order",
+        "group",
+        "time",
+        "duration",
+        "index",
+        "owner",
+        "region",
+        "license",
+        "created",
+        "updated",
+    }
+)
+
+_DYNAMODB_EXPRESSION_KEYWORDS = frozenset(
+    {
+        "SET",
+        "ADD",
+        "REMOVE",
+        "DELETE",
+        "AND",
+        "OR",
+        "NOT",
+        "IN",
+        "BETWEEN",
+        "if_not_exists",
+        "begins_with",
+        "attribute_exists",
+        "attribute_not_exists",
+        "attribute_type",
+        "contains",
+        "list_append",
+    }
+)
+
+
+def test_dynamo_chat_history_store_moto_end_to_end_and_owner_isolation() -> None:
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name="ap-south-1")
+        ddb.create_table(
+            TableName="docpedia-chat-dev-chat-history",
+            KeySchema=[
+                {"AttributeName": "sub", "KeyType": "HASH"},
+                {"AttributeName": "item_sk", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "sub", "AttributeType": "S"},
+                {"AttributeName": "item_sk", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        store = DynamoChatHistoryStore(
+            table_name="docpedia-chat-dev-chat-history",
+            region_name="ap-south-1",
+            ddb_resource=ddb,
+        )
+
+        now = datetime.now(UTC)
+        conv_a1 = str(uuid4())
+        conv_a2 = str(uuid4())
+        conv_b1 = str(uuid4())
+
+        # save_turn for doctor-a (2 turns in conv_a1 + 1 turn in conv_a2)
+        store.save_turn(
+            sub="doctor-a",
+            conv_id=conv_a1,
+            question_text="[Patient context: Age 65] Metformin eGFR threshold?",
+            answer_text="Contraindicated below eGFR 30 [c1].",
+            specialty="General / Internal Medicine",
+            citations=[],
+            cited_chunk_ids=["c1"],
+            honesty_flag_codes=[],
+            red_flag_category=None,
+            index_version="pgvector-v1",
+            truncated=False,
+            fallback_used=False,
+            now_dt=now,
+        )
+        store.save_turn(
+            sub="doctor-a",
+            conv_id=conv_a1,
+            question_text="What about eGFR 30 to 44?",
+            answer_text="Do not initiate between 30 and 45 [c1].",
+            specialty="General / Internal Medicine",
+            citations=[],
+            cited_chunk_ids=["c1"],
+            honesty_flag_codes=[],
+            red_flag_category=None,
+            index_version="pgvector-v1",
+            truncated=False,
+            fallback_used=False,
+            now_dt=now + timedelta(seconds=5),
+        )
+        store.save_turn(
+            sub="doctor-a",
+            conv_id=conv_a2,
+            question_text="Pediatric paracetamol dose?",
+            answer_text="Check body weight dosing [c2].",
+            specialty="Pediatrics",
+            citations=[],
+            cited_chunk_ids=["c2"],
+            honesty_flag_codes=[],
+            red_flag_category=None,
+            index_version="pgvector-v1",
+            truncated=False,
+            fallback_used=False,
+            now_dt=now + timedelta(seconds=10),
+        )
+        store.save_turn(
+            sub="doctor-b",
+            conv_id=conv_b1,
+            question_text="Doctor B private query",
+            answer_text="Doctor B private answer [c3].",
+            specialty="Diabetology & Cardiology",
+            citations=[],
+            cited_chunk_ids=["c3"],
+            honesty_flag_codes=[],
+            red_flag_category=None,
+            index_version="pgvector-v1",
+            truncated=False,
+            fallback_used=False,
+            now_dt=now + timedelta(seconds=15),
+        )
+
+        # list_conversations -> isolated per sub, newest first
+        list_a = store.list_conversations(sub="doctor-a")
+        assert [c.conv_id for c in list_a.conversations] == [conv_a2, conv_a1]
+        assert list_a.conversations[1].title == "Metformin eGFR threshold?"
+        assert list_a.conversations[1].turn_count == 2
+
+        list_b = store.list_conversations(sub="doctor-b")
+        assert [c.conv_id for c in list_b.conversations] == [conv_b1]
+
+        # get_conversation -> owner reads turns; cross-sub returns None
+        detail_a1 = store.get_conversation(sub="doctor-a", conv_id=conv_a1)
+        assert detail_a1 is not None
+        assert [t.question_text for t in detail_a1.turns] == [
+            "Metformin eGFR threshold?",
+            "What about eGFR 30 to 44?",
+        ]
+        assert store.get_conversation(sub="doctor-a", conv_id=conv_b1) is None
+
+        # delete_conversation -> cannot delete doctor-b's conv, can delete own conv_a1
+        assert store.delete_conversation(sub="doctor-a", conv_id=conv_b1) == 0
+        assert store.get_conversation(sub="doctor-b", conv_id=conv_b1) is not None
+
+        deleted_a1 = store.delete_conversation(sub="doctor-a", conv_id=conv_a1)
+        assert deleted_a1 == 3  # 1 CONV header + 2 TURN items
+        assert store.get_conversation(sub="doctor-a", conv_id=conv_a1) is None
+        assert [c.conv_id for c in store.list_conversations(sub="doctor-a").conversations] == [
+            conv_a2
+        ]
+
+        # delete_all_history -> deletes remaining doctor-a items only, leaves doctor-b untouched
+        deleted_all_a = store.delete_all_history(sub="doctor-a")
+        assert deleted_all_a == 2  # 1 CONV header + 1 TURN item for conv_a2
+        assert store.list_conversations(sub="doctor-a").conversations == []
+        assert [c.conv_id for c in store.list_conversations(sub="doctor-b").conversations] == [
+            conv_b1
+        ]
+
+        deleted_all_b = store.delete_all_history(sub="doctor-b")
+        assert deleted_all_b == 2
+        assert store.list_conversations(sub="doctor-b").conversations == []
+
+
+def test_dynamo_expressions_use_attribute_name_placeholders_and_avoid_reserved_words() -> None:
+    expr_keys = (
+        "KeyConditionExpression",
+        "FilterExpression",
+        "UpdateExpression",
+        "ConditionExpression",
+        "ProjectionExpression",
+    )
+    captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _SpyTable:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.meta = inner.meta
+
+        def _capture(self, op: str, kwargs: dict[str, Any]) -> None:
+            if any(k in kwargs for k in expr_keys):
+                captured_calls.append((op, dict(kwargs)))
+
+        def update_item(self, **kwargs: Any) -> dict[str, Any]:
+            self._capture("update_item", kwargs)
+            return self._inner.update_item(**kwargs)
+
+        def put_item(self, **kwargs: Any) -> dict[str, Any]:
+            self._capture("put_item", kwargs)
+            return self._inner.put_item(**kwargs)
+
+        def get_item(self, **kwargs: Any) -> dict[str, Any]:
+            self._capture("get_item", kwargs)
+            return self._inner.get_item(**kwargs)
+
+        def query(self, **kwargs: Any) -> dict[str, Any]:
+            self._capture("query", kwargs)
+            return self._inner.query(**kwargs)
+
+        def scan(self, **kwargs: Any) -> dict[str, Any]:
+            self._capture("scan", kwargs)
+            return self._inner.scan(**kwargs)
+
+    class _SpyDdbResource:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def Table(self, name: str) -> _SpyTable:
+            return _SpyTable(self._inner.Table(name))
+
+        def batch_write_item(self, **kwargs: Any) -> dict[str, Any]:
+            return self._inner.batch_write_item(**kwargs)
+
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name="ap-south-1")
+        ddb.create_table(
+            TableName="hist-tbl",
+            KeySchema=[
+                {"AttributeName": "sub", "KeyType": "HASH"},
+                {"AttributeName": "item_sk", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "sub", "AttributeType": "S"},
+                {"AttributeName": "item_sk", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb.create_table(
+            TableName="profiles-tbl",
+            KeySchema=[{"AttributeName": "sub", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "sub", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb.create_table(
+            TableName="audit-tbl",
+            KeySchema=[
+                {"AttributeName": "sub", "KeyType": "HASH"},
+                {"AttributeName": "event_sk", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "sub", "AttributeType": "S"},
+                {"AttributeName": "event_sk", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+
+        spy_ddb = _SpyDdbResource(ddb)
+        hist_store = DynamoChatHistoryStore(
+            table_name="hist-tbl",
+            region_name="ap-south-1",
+            ddb_resource=spy_ddb,
+        )
+        conv_id = str(uuid4())
+        hist_store.save_turn(
+            sub="doc-scan-1",
+            conv_id=conv_id,
+            question_text="Renal dosing check?",
+            answer_text="Safe [c1].",
+            specialty="General / Internal Medicine",
+            citations=[],
+            cited_chunk_ids=["c1"],
+            honesty_flag_codes=[],
+            red_flag_category=None,
+            index_version="pgvector-v1",
+            truncated=False,
+            fallback_used=False,
+        )
+        hist_store.list_conversations(sub="doc-scan-1")
+        hist_store.get_conversation(sub="doc-scan-1", conv_id=conv_id)
+        hist_store.delete_conversation(sub="doc-scan-1", conv_id=conv_id)
+        hist_store.save_turn(
+            sub="doc-scan-1",
+            conv_id=str(uuid4()),
+            question_text="Second check?",
+            answer_text="Also safe [c1].",
+            specialty="General / Internal Medicine",
+            citations=[],
+            cited_chunk_ids=["c1"],
+            honesty_flag_codes=[],
+            red_flag_category=None,
+            index_version="pgvector-v1",
+            truncated=False,
+            fallback_used=False,
+        )
+        hist_store.delete_all_history(sub="doc-scan-1")
+
+        repo = DynamoDoctorAuthRepository(
+            profiles_table_name="profiles-tbl",
+            audit_table_name="audit-tbl",
+            region_name="ap-south-1",
+            ddb_resource=spy_ddb,
+        )
+        repo.submit_verification(
+            sub="doc-scan-1",
+            email="scan@hospital.in",
+            full_name="Dr. Scan",
+            nmc_registration_no="KMC-9001",
+            state_medical_council="Karnataka Medical Council",
+            specialty="General / Internal Medicine",
+        )
+        repo.list_profiles(status="PENDING")
+        repo.apply_decision(
+            target_sub="doc-scan-1",
+            reviewer_sub="admin-1",
+            decision="VERIFIED",
+            reason="Verified",
+        )
+        repo.record_clinical_audit(
+            sub="doc-scan-1",
+            event_type="CLINICAL_QUERY",
+            index_version="pgvector-v1",
+            cited_chunk_ids=["c1"],
+            honesty_flags=[],
+            latency_ms=10,
+        )
+        repo.list_audit_events("doc-scan-1")
+        repo.list_clinical_audit_events("doc-scan-1")
+
+    assert len(captured_calls) >= 12
+    for op, kwargs in captured_calls:
+        attr_names = kwargs.get("ExpressionAttributeNames") or {}
+        for key in expr_keys:
+            expr = kwargs.get(key)
+            if expr is None:
+                continue
+            # ConditionBase objects (Attr/Key) compile ExpressionAttributeNames via boto3.
+            if not isinstance(expr, str):
+                continue
+
+            # Every #placeholder in the expression must exist in ExpressionAttributeNames.
+            for alias in re.findall(r"#[A-Za-z_][A-Za-z0-9_]*", expr):
+                assert alias in attr_names, f"{op}.{key} missing alias {alias} in {attr_names}"
+
+            # Strip #aliases and :value placeholders; any remaining identifier must be a
+            # DynamoDB operator/function keyword, NEVER a raw attribute name or reserved word.
+            stripped = re.sub(r"[#:][A-Za-z_][A-Za-z0-9_]*", " ", expr)
+            raw_tokens = re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", stripped)
+            for token in raw_tokens:
+                assert token.lower() not in _DYNAMODB_RESERVED_WORDS, (
+                    f"{op}.{key} contains unaliased reserved word {token!r}: {expr}"
+                )
+                assert token in _DYNAMODB_EXPRESSION_KEYWORDS, (
+                    f"{op}.{key} contains raw attribute identifier {token!r}: {expr}"
+                )

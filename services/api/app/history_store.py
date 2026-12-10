@@ -597,14 +597,23 @@ class DynamoChatHistoryStore:
         upd_resp = self._table.update_item(
             Key={"sub": sub, "item_sk": header_sk},
             UpdateExpression=(
-                "SET conv_id = :cid, "
-                "title = if_not_exists(title, :title), "
-                "specialty = :spec, "
-                "created_at = if_not_exists(created_at, :now_iso), "
-                "updated_at = :now_iso, "
-                "expires_at = :exp "
-                "ADD turn_count :one"
+                "SET #conv_id = :cid, "
+                "#title = if_not_exists(#title, :title), "
+                "#specialty = :spec, "
+                "#created_at = if_not_exists(#created_at, :now_iso), "
+                "#updated_at = :now_iso, "
+                "#expires_at = :exp "
+                "ADD #turn_count :one"
             ),
+            ExpressionAttributeNames={
+                "#conv_id": "conv_id",
+                "#title": "title",
+                "#specialty": "specialty",
+                "#created_at": "created_at",
+                "#updated_at": "updated_at",
+                "#expires_at": "expires_at",
+                "#turn_count": "turn_count",
+            },
             ExpressionAttributeValues={
                 ":cid": conv_id,
                 ":title": title_candidate,
@@ -683,7 +692,8 @@ class DynamoChatHistoryStore:
         offset = _decode_offset_token(next_token)
 
         items = self._query_all(
-            KeyConditionExpression="sub = :s AND begins_with(item_sk, :p)",
+            KeyConditionExpression="#sub = :s AND begins_with(#item_sk, :p)",
+            ExpressionAttributeNames={"#sub": "sub", "#item_sk": "item_sk"},
             ExpressionAttributeValues={":s": sub, ":p": "CONV#"},
         )
         active = [
@@ -722,7 +732,8 @@ class DynamoChatHistoryStore:
             return None
 
         raw_turns = self._query_all(
-            KeyConditionExpression="sub = :s AND begins_with(item_sk, :p)",
+            KeyConditionExpression="#sub = :s AND begins_with(#item_sk, :p)",
+            ExpressionAttributeNames={"#sub": "sub", "#item_sk": "item_sk"},
             ExpressionAttributeValues={":s": sub, ":p": f"TURN#{conv_id}#"},
             ScanIndexForward=True,
         )
@@ -765,17 +776,17 @@ class DynamoChatHistoryStore:
         keys: list[dict[str, str]] = []
         hdr = self._table.get_item(
             Key={"sub": sub, "item_sk": f"CONV#{conv_id}"},
-            ProjectionExpression="#s, item_sk",
-            ExpressionAttributeNames={"#s": "sub"},
+            ProjectionExpression="#sub, #item_sk",
+            ExpressionAttributeNames={"#sub": "sub", "#item_sk": "item_sk"},
         ).get("Item")
         if hdr:
             keys.append({"sub": str(hdr["sub"]), "item_sk": str(hdr["item_sk"])})
 
         turn_keys = self._query_all(
-            KeyConditionExpression="sub = :s AND begins_with(item_sk, :p)",
+            KeyConditionExpression="#sub = :s AND begins_with(#item_sk, :p)",
             ExpressionAttributeValues={":s": sub, ":p": f"TURN#{conv_id}#"},
-            ProjectionExpression="#s, item_sk",
-            ExpressionAttributeNames={"#s": "sub"},
+            ProjectionExpression="#sub, #item_sk",
+            ExpressionAttributeNames={"#sub": "sub", "#item_sk": "item_sk"},
         )
         for row in turn_keys:
             keys.append({"sub": str(row["sub"]), "item_sk": str(row["item_sk"])})
@@ -784,10 +795,10 @@ class DynamoChatHistoryStore:
 
     def delete_all_history(self, *, sub: str) -> int:
         rows = self._query_all(
-            KeyConditionExpression="sub = :s",
+            KeyConditionExpression="#sub = :s",
             ExpressionAttributeValues={":s": sub},
-            ProjectionExpression="#s, item_sk",
-            ExpressionAttributeNames={"#s": "sub"},
+            ProjectionExpression="#sub, #item_sk",
+            ExpressionAttributeNames={"#sub": "sub", "#item_sk": "item_sk"},
         )
         keys = [{"sub": str(r["sub"]), "item_sk": str(r["item_sk"])} for r in rows]
         return self._batch_delete_keys(keys)

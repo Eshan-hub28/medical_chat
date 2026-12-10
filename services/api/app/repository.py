@@ -676,9 +676,12 @@ class DynamoDoctorAuthRepository:
             self._profiles_table.put_item(
                 Item=profile.model_dump(),
                 ConditionExpression=(
-                    "attribute_not_exists(#s) OR verification_status IN (:u, :r, :p)"
+                    "attribute_not_exists(#sub) OR #verification_status IN (:u, :r, :p)"
                 ),
-                ExpressionAttributeNames={"#s": "sub"},
+                ExpressionAttributeNames={
+                    "#sub": "sub",
+                    "#verification_status": "verification_status",
+                },
                 ExpressionAttributeValues={
                     ":u": "UNVERIFIED",
                     ":r": "REJECTED",
@@ -742,14 +745,22 @@ class DynamoDoctorAuthRepository:
             self._profiles_table.update_item(
                 Key={"sub": target_sub},
                 UpdateExpression=(
-                    "SET verification_status = :new_status, "
-                    "verified_at = :verified_at, "
-                    "annual_reverify_due = :annual_due, "
-                    "decision_reason = :reason, "
-                    "reviewed_by = :reviewed_by, "
-                    "updated_at = :updated_at"
+                    "SET #verification_status = :new_status, "
+                    "#verified_at = :verified_at, "
+                    "#annual_reverify_due = :annual_due, "
+                    "#decision_reason = :reason, "
+                    "#reviewed_by = :reviewed_by, "
+                    "#updated_at = :updated_at"
                 ),
-                ConditionExpression="verification_status = :expected_status",
+                ConditionExpression="#verification_status = :expected_status",
+                ExpressionAttributeNames={
+                    "#verification_status": "verification_status",
+                    "#verified_at": "verified_at",
+                    "#annual_reverify_due": "annual_reverify_due",
+                    "#decision_reason": "decision_reason",
+                    "#reviewed_by": "reviewed_by",
+                    "#updated_at": "updated_at",
+                },
                 ExpressionAttributeValues={
                     ":new_status": new_status,
                     ":verified_at": verified_at,
@@ -821,7 +832,8 @@ class DynamoDoctorAuthRepository:
 
     def list_audit_events(self, sub: str) -> list[AuthAuditEvent]:
         resp = self._audit_table.query(
-            KeyConditionExpression="sub = :s",
+            KeyConditionExpression="#sub = :s",
+            ExpressionAttributeNames={"#sub": "sub"},
             ExpressionAttributeValues={":s": sub},
         )
         return [
@@ -857,7 +869,8 @@ class DynamoDoctorAuthRepository:
 
     def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]:
         resp = self._audit_table.query(
-            KeyConditionExpression="sub = :s",
+            KeyConditionExpression="#sub = :s",
+            ExpressionAttributeNames={"#sub": "sub"},
             ExpressionAttributeValues={":s": sub},
         )
         return [

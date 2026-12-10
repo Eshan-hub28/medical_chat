@@ -934,7 +934,7 @@ def test_dynamo_repository_conditional_writes_consistent_read_and_legacy_audit_r
 
         def update_item(self, **kwargs: Any) -> dict[str, Any]:
             self.calls.append(("update_item", kwargs))
-            assert kwargs["ConditionExpression"] == "verification_status = :expected_status"
+            assert kwargs["ConditionExpression"] == "#verification_status = :expected_status"
             sub = kwargs["Key"]["sub"]
             vals = kwargs["ExpressionAttributeValues"]
             cur = self.items.get(sub)
