@@ -48,6 +48,7 @@ interface WorkspaceShellProps {
   verificationStatus?: VerificationStatus | null;
   isAuthenticated?: boolean;
   isClinicalReviewer?: boolean;
+  patientContextEnabled?: boolean;
   activeModule?: ClinicalModule;
   drugSafetyMode?: boolean;
   onSelectModule?: (mod: ClinicalModule, options?: { drugSafety?: boolean }) => void;
@@ -105,6 +106,7 @@ export function WorkspaceShell({
   verificationStatus,
   isAuthenticated = false,
   isClinicalReviewer = false,
+  patientContextEnabled = false,
   activeModule = "chat",
   drugSafetyMode = false,
   onSelectModule,
@@ -176,7 +178,9 @@ export function WorkspaceShell({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {isAuthenticated && isVerifiedDoctor ? <PatientContextBar /> : null}
+            {isAuthenticated && isVerifiedDoctor && patientContextEnabled ? (
+              <PatientContextBar />
+            ) : null}
 
             <Badge variant="outline">
               <Languages aria-hidden="true" />

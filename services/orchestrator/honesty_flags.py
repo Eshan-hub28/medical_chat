@@ -13,19 +13,32 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import defaultdict
 
-from .guardrails import FIXED_RED_FLAG_BANNERS, FIXED_REFUSAL_MESSAGES
+from .guardrails import (
+    FIXED_RED_FLAG_BANNERS,
+    FIXED_REFUSAL_MESSAGES,
+    normalize_safety_text,
+)
 from .models import ADVISORY_DISCLAIMER, CitationMetadata, HonestyFlag
 
-REMOVED_UNCITED_DOSE_TEXT = "[Removed: dose statement without a cited source]"
+REMOVED_UNCITED_DOSE_TEXT = "[Removed: numeric statement without a cited source]"
+REMOVED_UNCITED_TABLE_ROW_TEXT = "| [Removed: numeric statement without a cited source] |"
 _CITE_GROUP_BODY = r"[A-Za-z0-9_.:-]+(?:\s*[,;]\s*[A-Za-z0-9_.:-]+)*"
 _CITE_MAYBE_PARTIAL = r"[A-Za-z0-9_.:-]*(?:\s*[,;]\s*[A-Za-z0-9_.:-]*)*"
 _SENTENCE_SPLIT_RE = re.compile(
     rf"([.!?](?:\s*\[{_CITE_GROUP_BODY}\])*)(\s+)"
     rf"(?=[A-Z0-9*(\"']|\[(?!{_CITE_MAYBE_PARTIAL}(?:\]|$)))"
 )
-_LIST_OR_HEADING_PREFIX_RE = re.compile(r"^(?:[-*•]+|\d+[.)]|#{1,6})\s+")
+_LINE_PREFIX_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^#{1,6}(?:\s+|$)"),
+    re.compile(r"^\d+[.)](?=\s|$|[*_])"),
+    re.compile(r"^[-*+•]+(?:\s+|$)"),
+    re.compile(r"^>+\s*"),
+    re.compile(r"^(?:\*{1,3}|_{1,3})"),
+)
+_LIST_OR_HEADING_PREFIX_RE = re.compile(r"^(?:[-*+•]+|\d+[.)]|#{1,6})\s+")
 _MARKDOWN_HEADING_RE = re.compile(r"^#{1,6}\s+.+$")
 
 INDIAN_GUIDELINE_ORGS: frozenset[str] = frozenset(
@@ -85,47 +98,62 @@ _LAB_THRESHOLD_RE = re.compile(
     re.IGNORECASE,
 )
 
-# G1 (D-034): Number + Cue widened dose/threshold detection (outside [citation] markers)
-_BRACKET_CITATION_STRIP_RE = re.compile(r"\[[^\]]*\]")
+# D-041 F1-F4 fail-closed numeric detection & explicit biomarker allow-list
+_ANY_BRACKET_RE = re.compile(r"\[([^\[\]]*)\]")
 
 _NUMBER_WORD_RE = re.compile(
     r"\b(?:"
-    r"half|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-    r"fifteen|twenty|thirty|fifty|hundred|thousand|once|twice|thrice"
+    r"zero|one|two|three|four|five|six|seven|eight|nine|ten|"
+    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|"
+    r"hundreds?|thousands?|millions?|billions?|trillions?|lakhs?|crores?|"
+    r"half|halve|halved|halving|quarter|"
+    r"once|twice|thrice|single|double|triple|treble|triplicate|quadruple|quintuple|"
+    r"sextuple|septuple|octuple|"
+    r"third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|"
+    r"seventeenth|eighteenth|nineteenth|twentieth|"
+    r"thirtieth|fortieth|fiftieth|sixtieth|seventieth|eightieth|ninetieth|"
+    r"hundredth|thousandth|millionth|"
+    r"dozens?|couple|pair|"
+    r"[a-z]+fold"
     r")\b",
     re.IGNORECASE,
 )
 
-_UNIT_AFTER_NUM_OR_BOUNDARY = (
-    r"(?:\b|(?<=\d))(?:"
-    r"mg/dl|mg|mcg|[µμ]g|micrograms?|milligrams?|grams?|g|ng|kg|ml|l|"
-    r"iu|u|units?|meq|mmol|ms|bpm|mmhg|cm"
-    r")\b"
+_ALLOWLIST_DIABETES_RE = re.compile(
+    r"\btype\s+[12]\s+(?:diabetes(?:\s+mellitus)?|dm)\b",
+    re.IGNORECASE,
 )
-
-_CUE_RE = re.compile(
+_ALLOWLIST_VITAMIN_PHRASE_RE = re.compile(
+    r"\bvitamin\s+(?:B12|D3)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_ALLOWLIST_TOKENS_RE = re.compile(
+    r"(?<![A-Za-z0-9-])"
     r"(?:"
-    # Dose forms
-    r"\b(?:tablets?|tabs?|capsules?|caps?|puffs?|drops?|sachets?|amps?|ampoules?|"
-    r"vials?|sprays?|patch(?:es)?|doses?)\b"
-    # Units (including compact 500mg / 10U forms and temperature/percent symbols)
-    rf"|{_UNIT_AFTER_NUM_OR_BOUNDARY}"
-    r"|(?<!\w)°\s*[cf]\b"
-    r"|(?:\d\s*%|(?<!\w)%(?!\w))"
-    # Frequency / route
-    r"|\b(?:daily|nightly|at\s+night|once|twice|thrice|bd|bid|tid|tds|qid|od|hs|sos|prn|stat|"
-    r"q\d+h|every\s+(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
-    r"(?:hours?|days?)|per\s+day|iv|im|sc|po|infusion|bolus|titrate|taper)\b"
-    # Comparators (word and symbol forms)
-    r"|\b(?:below|above|under|over|less\s+than|greater\s+than|more\s+than|at\s+least|"
-    r"up\s+to|maximum|max|minimum|target|cut-off|cutoff|threshold|or\s+more|or\s+less)\b"
-    r"|<=|>=|≤|≥|[><=]"
-    # Vitals / labs
-    r"|\b(?:glucose|fpg|ppg|rbs|hba1c|ldl|hdl|cholesterol|triglycerides|tsh|qtc|spo2|"
-    r"saturation|temperature|heart\s+rate|hr|rr|alt|ast|bilirubin|albumin|calcium|"
-    r"magnesium|troponin|cd4|viral\s+load|bmi|weight|"
-    r"egfr|gfr|creatinine|crcl|potassium|sodium|inr|bp|sbp|dbp|platelets|hemoglobin|lactate)\b"
-    r")",
+    r"SGLT2i?"
+    r"|DPP-4i?"
+    r"|DPP4"
+    r"|GLP-1(?:RA)?"
+    r"|HbA1c"
+    r"|SpO2"
+    r"|PaO2"
+    r"|PaCO2"
+    r"|FiO2"
+    r"|FEV1"
+    r"|CHA2DS2-VASc"
+    r"|COVID-19"
+    r"|SARS-CoV-2"
+    r"|T[12]DM"
+    r"|P2Y12"
+    r"|IL-6"
+    r"|CD4"
+    r"|HER2"
+    r"|BRCA[12]"
+    r"|CYP\d{1,2}[A-Z]\d{0,2}"
+    r")s?"
+    r"(?![A-Za-z0-9-])",
     re.IGNORECASE,
 )
 
@@ -156,6 +184,19 @@ _CLINICAL_DIRECTIVE_RE = re.compile(
 )
 
 
+def _strip_line_start_prefixes(text: str) -> str:
+    """Repeatedly strip markdown headings, list markers, bullets, blockquotes, and emphasis."""
+    cur = text.lstrip()
+    while True:
+        prev = cur
+        cur = cur.lstrip()
+        for pat in _LINE_PREFIX_PATTERNS:
+            cur = pat.sub("", cur, count=1)
+        if cur == prev:
+            break
+    return cur.strip()
+
+
 def split_sentences(text: str) -> list[str]:
     """Split generated markdown/prose into sentences, keeping trailing citations attached."""
     sentences: list[str] = []
@@ -164,11 +205,14 @@ def split_sentences(text: str) -> list[str]:
         if not cleaned:
             continue
         # Strip leading list bullets/numbering while keeping markdown `#` headings identifiable
-        cleaned = re.sub(r"^(?:[-*•]+|\d+[.)])\s+", "", cleaned).strip()
+        cleaned = re.sub(r"^(?:[-*+•]+|\d+[.)])\s+", "", cleaned).strip()
         if not cleaned:
             continue
         pos = 0
         for match in _SENTENCE_SPLIT_RE.finditer(cleaned):
+            # Do not split off a leading list/heading prefix (e.g. "## 1. Give 500 mg")
+            if pos == 0 and not _strip_line_start_prefixes(cleaned[: match.end(1)]):
+                continue
             part = cleaned[pos : match.end(1)].strip()
             if part:
                 sentences.append(part)
@@ -223,10 +267,20 @@ def _extract_citation_tokens(sentence: str) -> list[str]:
     return tokens
 
 
+def _parse_bracket_parts(inner: str) -> list[str]:
+    return [p.strip() for p in re.split(r"\s*,\s*", inner) if p.strip()]
+
+
 def _extract_valid_citations(sentence: str, chunk_map: dict[str, CitationMetadata]) -> list[str]:
+    """Return retrieved chunk IDs ONLY from brackets where every comma-part is valid (F4)."""
     if not chunk_map:
         return []
-    return [cid for cid in _extract_citation_tokens(sentence) if cid in chunk_map]
+    valid: list[str] = []
+    for inner in _ANY_BRACKET_RE.findall(sentence):
+        parts = _parse_bracket_parts(inner)
+        if parts and all(part in chunk_map for part in parts):
+            valid.extend(parts)
+    return valid
 
 
 def extract_cited_chunk_ids(
@@ -252,18 +306,85 @@ _EXACT_SYSTEM_EXEMPT_TEXTS: frozenset[str] = frozenset(
 )
 
 
-def _has_number_outside_citations(text: str) -> bool:
-    """Return True if text contains a digit or number word outside ``[...]`` markers."""
-    stripped = _BRACKET_CITATION_STRIP_RE.sub(" ", text)
-    return bool(re.search(r"\d", stripped) or _NUMBER_WORD_RE.search(stripped))
+def _iter_valid_citation_matches(
+    text: str, chunk_map: dict[str, CitationMetadata]
+) -> list[re.Match[str]]:
+    if not chunk_map:
+        return []
+    matches: list[re.Match[str]] = []
+    for match in _ANY_BRACKET_RE.finditer(text):
+        parts = _parse_bracket_parts(match.group(1))
+        if parts and all(part in chunk_map for part in parts):
+            matches.append(match)
+    return matches
 
 
-def _has_dose_or_threshold(text: str) -> bool:
-    """Detect doses, strengths, units, or thresholds via strict patterns OR number+cue."""
-    if _DOSE_OR_UNIT_RE.search(text) or _LAB_THRESHOLD_RE.search(text):
+def _strip_valid_citation_brackets(
+    text: str, chunk_map: dict[str, CitationMetadata] | None
+) -> str:
+    """Strip ONLY `[...]` brackets whose every comma-separated part is a retrieved chunk_id."""
+    if not chunk_map:
+        return text
+
+    def _repl(match: re.Match[str]) -> str:
+        parts = _parse_bracket_parts(match.group(1))
+        if parts and all(part in chunk_map for part in parts):
+            return " "
+        return match.group(0)
+
+    return _ANY_BRACKET_RE.sub(_repl, text)
+
+
+def _strip_allowlisted_tokens(text: str) -> str:
+    """Remove only explicitly allow-listed biomarker/vitamin/diabetes items (D-041 F1/G4)."""
+    without_diabetes = _ALLOWLIST_DIABETES_RE.sub(" ", text)
+    without_vitamins = _ALLOWLIST_VITAMIN_PHRASE_RE.sub(" ", without_diabetes)
+    return _EXPLICIT_ALLOWLIST_TOKENS_RE.sub(" ", without_vitamins)
+
+
+def _has_unicode_numeric(text: str) -> bool:
+    for ch in text:
+        try:
+            unicodedata.numeric(ch)
+            return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _has_number_outside_citations(
+    text: str,
+    chunk_map: dict[str, CitationMetadata] | None = None,
+) -> bool:
+    """Return True if raw/normalized text has Unicode numeric or number word outside valid cites."""
+    raw_stripped = _strip_valid_citation_brackets(text, chunk_map)
+    raw_remainder = _strip_allowlisted_tokens(raw_stripped)
+    if _has_unicode_numeric(raw_remainder) or _NUMBER_WORD_RE.search(raw_remainder):
         return True
-    stripped = _BRACKET_CITATION_STRIP_RE.sub(" ", text)
-    return bool(_has_number_outside_citations(text) and _CUE_RE.search(stripped))
+
+    normalized = normalize_safety_text(raw_stripped)
+    remainder = _strip_allowlisted_tokens(normalized)
+    return bool(_has_unicode_numeric(remainder) or _NUMBER_WORD_RE.search(remainder))
+
+
+def _has_dose_or_threshold(
+    text: str,
+    chunk_map: dict[str, CitationMetadata] | None = None,
+) -> bool:
+    """Fail-closed numeric or dose/threshold detection (D-041/D-042 G1-G4/H3)."""
+    raw_without_valid = _strip_valid_citation_brackets(text, chunk_map)
+    normalized_without_valid = normalize_safety_text(raw_without_valid)
+    if (
+        _DOSE_OR_UNIT_RE.search(normalized_without_valid)
+        or _LAB_THRESHOLD_RE.search(normalized_without_valid)
+    ):
+        return True
+    return _has_number_outside_citations(text, chunk_map)
+
+
+def text_has_numeric_content(text: str) -> bool:
+    """Shared NUMBER/dose predicate for fallback excerpt checking (G5)."""
+    return _has_dose_or_threshold(text, None)
 
 
 def _gate_single_segment(
@@ -271,19 +392,22 @@ def _gate_single_segment(
     chunk_map: dict[str, CitationMetadata],
     sentence_index: int,
 ) -> tuple[str, HonestyFlag | None]:
-    """Deterministic dose/threshold citation gate for one completed sentence."""
+    """Fail-closed numeric/dose citation gate for one completed sentence or line."""
     stripped = segment.strip()
-    cleaned = _LIST_OR_HEADING_PREFIX_RE.sub("", stripped).strip()
+    cleaned = _strip_line_start_prefixes(stripped)
     if not cleaned:
         return segment, None
     if stripped in _EXACT_SYSTEM_EXEMPT_TEXTS or cleaned in _EXACT_SYSTEM_EXEMPT_TEXTS:
         return segment, None
 
-    if not _has_dose_or_threshold(cleaned):
-        return segment, None
-
-    valid_cids = _extract_valid_citations(cleaned, chunk_map)
-    if valid_cids:
+    # H3: Match valid citations on raw text only (normalized text is for number checks only).
+    valid_matches = _iter_valid_citation_matches(cleaned, chunk_map)
+    if valid_matches:
+        # G1: A valid citation only covers text BEFORE it; check anything after the last citation.
+        trailing = cleaned[valid_matches[-1].end() :]
+        if not trailing.strip() or not _has_dose_or_threshold(trailing, chunk_map):
+            return segment, None
+    elif not _has_dose_or_threshold(cleaned, chunk_map):
         return segment, None
 
     flag = HonestyFlag(
@@ -291,12 +415,15 @@ def _gate_single_segment(
         sentence_index=sentence_index,
         sentence="",
         reason=(
-            "Dose, strength, unit, or threshold statement lacked a retrieved "
+            "Numeric or dosing statement lacked a retrieved "
             "[chunk_id] citation and was removed before display."
         ),
         cited_chunk_ids=[],
     )
-    return REMOVED_UNCITED_DOSE_TEXT, flag
+    replacement = (
+        REMOVED_UNCITED_TABLE_ROW_TEXT if stripped.startswith("|") else REMOVED_UNCITED_DOSE_TEXT
+    )
+    return replacement, flag
 
 
 class SentenceStreamGate:
@@ -326,6 +453,9 @@ class SentenceStreamGate:
         out: list[str] = []
         pos = 0
         for match in _SENTENCE_SPLIT_RE.finditer(line):
+            # Keep leading list/heading markers (e.g. "## 1. Give 500 mg") attached to the item
+            if pos == 0 and not _strip_line_start_prefixes(line[: match.end(1)]):
+                continue
             piece = line[pos : match.end(1)]
             out.append(self._gate_piece(piece))
             out.append(match.group(2))

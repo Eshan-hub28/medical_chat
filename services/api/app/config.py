@@ -1,12 +1,20 @@
 """Application configuration via Pydantic v2 settings."""
 
 import os
+import sys
 import tempfile
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+_SERVICES_ROOT = Path(__file__).resolve().parents[2]
+if str(_SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SERVICES_ROOT))
+
+from orchestrator.models import diagnosis_cds_enabled  # noqa: E402
 
 
 def _default_local_auth_db_path() -> str:
@@ -65,6 +73,11 @@ class Settings(BaseSettings):
         default=False,
         alias="ENABLE_DIAGNOSIS_CDS",
     )
+
+    @field_validator("enable_diagnosis_cds", mode="before")
+    @classmethod
+    def _parse_enable_diagnosis_cds(cls, value: object) -> bool:
+        return diagnosis_cds_enabled(value)
 
     clinical_disclaimer: str = (
         "Advisory only (SR-6): DocPedia is a clinical decision-support and reference "

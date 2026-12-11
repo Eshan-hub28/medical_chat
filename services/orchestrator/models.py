@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 UUID_V4_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+
+
+def diagnosis_cds_enabled(value: object) -> bool:
+    """Strict parser: enabled ONLY when value is literally `'true'` (after strip)."""
+    return value is not None and str(value).strip() == "true"
 
 ADVISORY_DISCLAIMER = (
     "DocPedia provides cited clinical reference information for verified clinicians only. "
@@ -80,11 +85,52 @@ class ChatTurn(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
 
 
+class PatientContext(BaseModel):
+    """Strict optional non-identifying clinical context (only used when enabled)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    age_years: int | None = Field(default=None, ge=0, le=120)
+    sex: Literal["female", "male", "other"] | None = None
+    weight_kg: float | None = Field(default=None, ge=0.5, le=400.0)
+    pregnancy: Literal["not_pregnant", "pregnant", "breastfeeding"] | None = None
+    allergies: list[Annotated[str, Field(min_length=1, max_length=60)]] | None = Field(
+        default=None,
+        max_length=20,
+    )
+    egfr: float | None = Field(default=None, ge=0.0, le=200.0)
+    medications: list[Annotated[str, Field(min_length=1, max_length=80)]] | None = Field(
+        default=None,
+        max_length=30,
+    )
+
+    @field_validator("allergies", "medications", mode="before")
+    @classmethod
+    def _strip_list_items(cls, value: Any) -> Any:
+        if value is None or not isinstance(value, list):
+            return value
+        return [item.strip() if isinstance(item, str) else item for item in value]
+
+    def is_empty(self) -> bool:
+        return (
+            self.age_years is None
+            and self.sex is None
+            and self.weight_kg is None
+            and self.pregnancy is None
+            and not self.allergies
+            and self.egfr is None
+            and not self.medications
+        )
+
+
 class OrchestratorRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     query: str = Field(min_length=1, max_length=4000)
     specialty: str | None = None
     conv_id: str | None = None
     session_history: list[ChatTurn] = Field(default_factory=list, max_length=20)
+    patient_context: PatientContext | None = None
     stream: bool = True
 
     @field_validator("conv_id")

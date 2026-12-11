@@ -19,7 +19,13 @@ export function PatientContextBar() {
   if (patientContext.age.trim()) summaryParts.push(`${patientContext.age.trim()}y`);
   if (patientContext.sex) summaryParts.push(patientContext.sex);
   if (patientContext.weight_kg.trim()) summaryParts.push(`${patientContext.weight_kg.trim()} kg`);
-  if (patientContext.pregnancy) summaryParts.push("Pregnant");
+  if (patientContext.pregnancy === "pregnant") {
+    summaryParts.push("Pregnant");
+  } else if (patientContext.pregnancy === "breastfeeding") {
+    summaryParts.push("Breastfeeding");
+  } else if (patientContext.pregnancy === "not_pregnant") {
+    summaryParts.push("Not pregnant");
+  }
   if (patientContext.egfr.trim()) summaryParts.push(`eGFR ${patientContext.egfr.trim()}`);
   if (patientContext.allergies.trim()) summaryParts.push(`Allergy: ${patientContext.allergies.trim()}`);
   if (patientContext.current_meds.trim()) {
@@ -117,7 +123,8 @@ export function PatientContextBar() {
                 id="ctx-weight"
                 type="number"
                 step="0.1"
-                min={0}
+                min={0.5}
+                max={400}
                 placeholder="e.g. 68"
                 value={patientContext.weight_kg}
                 onChange={(e) => updatePatientContext({ weight_kg: e.target.value })}
@@ -131,6 +138,7 @@ export function PatientContextBar() {
                 type="number"
                 step="1"
                 min={0}
+                max={200}
                 placeholder="e.g. 45"
                 value={patientContext.egfr}
                 onChange={(e) => updatePatientContext({ egfr: e.target.value })}
@@ -138,15 +146,27 @@ export function PatientContextBar() {
             </div>
           </div>
 
-          <div className="mt-3 flex items-center gap-2">
-            <input
+          <div className="mt-3 flex flex-col gap-1">
+            <Label htmlFor="ctx-pregnancy">Pregnancy status</Label>
+            <select
               id="ctx-pregnancy"
-              type="checkbox"
-              checked={patientContext.pregnancy}
-              onChange={(e) => updatePatientContext({ pregnancy: e.target.checked })}
-              className="size-4 rounded border-border accent-primary"
-            />
-            <Label htmlFor="ctx-pregnancy">Pregnant / Gestation consideration</Label>
+              value={patientContext.pregnancy}
+              onChange={(e) =>
+                updatePatientContext({
+                  pregnancy: e.target.value as
+                    | ""
+                    | "not_pregnant"
+                    | "pregnant"
+                    | "breastfeeding",
+                })
+              }
+              className="h-9 w-full rounded-md border border-border bg-background px-2.5 py-1 text-sm text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <option value="">Not stated</option>
+              <option value="not_pregnant">Not pregnant</option>
+              <option value="pregnant">Pregnant</option>
+              <option value="breastfeeding">Breastfeeding</option>
+            </select>
           </div>
 
           <div className="mt-3 flex flex-col gap-2">

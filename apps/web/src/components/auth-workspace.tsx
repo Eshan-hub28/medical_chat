@@ -796,6 +796,7 @@ export function AuthWorkspace({
       doctorEmail={me?.email ?? (tokens ? email : null)}
       verificationStatus={verificationStatus}
       isClinicalReviewer={isClinicalReviewer}
+      patientContextEnabled={Boolean(runtimeConfig?.patientContextEnabled)}
       activeModule={activeModule}
       drugSafetyMode={drugSafetyMode}
       onSelectModule={handleSelectModule}
@@ -1284,6 +1285,7 @@ export function AuthWorkspace({
               apiUrl={runtimeConfig.apiUrl}
               auth={sessionContext}
               drugSafetyMode={drugSafetyMode}
+              patientContextEnabled={Boolean(runtimeConfig.patientContextEnabled)}
             />
           ) : null}
 

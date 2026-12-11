@@ -3,16 +3,62 @@
 from __future__ import annotations
 
 import json
+import sys
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
+from pathlib import Path
 from typing import Annotated, Any
 
 import jwt
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from jwt import InvalidTokenError, PyJWKClient
 
 from app.config import Settings, get_settings
 from app.models import DoctorIdentity, DoctorProfile
 from app.repository import DoctorAuthRepository
+
+_SERVICES_ROOT = Path(__file__).resolve().parents[2]
+if str(_SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SERVICES_ROOT))
+
+from orchestrator.models import ChatTurn, OrchestratorRequest, PatientContext  # noqa: E402
+
+_ALLOWED_VALIDATION_LOC_NAMES: frozenset[str] = frozenset(
+    {
+        "body",
+        "query",
+        "path",
+        "header",
+        *OrchestratorRequest.model_fields.keys(),
+        *PatientContext.model_fields.keys(),
+        *ChatTurn.model_fields.keys(),
+    }
+)
+
+
+def sanitize_validation_errors(
+    errors: Sequence[Mapping[str, Any]],
+    allowed_loc_names: frozenset[str] = _ALLOWED_VALIDATION_LOC_NAMES,
+) -> list[dict[str, Any]]:
+    """Keep only int (not bool), 'body'/allowed field names (else '<extra>'), and type."""
+    safe_errors: list[dict[str, Any]] = []
+    for err in errors:
+        safe_loc = [
+            item
+            if (isinstance(item, int) and not isinstance(item, bool))
+            or (isinstance(item, str) and item in allowed_loc_names)
+            else "<extra>"
+            for item in err.get("loc", ())
+        ]
+        safe_errors.append(
+            {
+                "loc": safe_loc,
+                "type": str(err.get("type", "validation_error")),
+            }
+        )
+    return safe_errors
 
 
 class ApiJsonError(Exception):
@@ -22,6 +68,19 @@ class ApiJsonError(Exception):
         super().__init__(str(payload))
         self.status_code = status_code
         self.payload = payload
+
+
+def install_safe_validation_handler(application: FastAPI) -> None:
+    """Return 422 with safe field locations/types only (no input, ctx, or extra keys)."""
+
+    @application.exception_handler(RequestValidationError)
+    def _handle_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            content={"detail": sanitize_validation_errors(exc.errors())},
+        )
 
 
 @lru_cache(maxsize=8)

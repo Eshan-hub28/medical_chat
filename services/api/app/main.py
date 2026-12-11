@@ -15,6 +15,7 @@ from app.auth import (
     get_group_sync,
     get_platform_admin,
     get_repository,
+    install_safe_validation_handler,
     require_platform_admin,
 )
 from app.clinical_routes import build_default_orchestrator, create_clinical_router
@@ -85,6 +86,8 @@ def create_app(
     @application.exception_handler(ApiJsonError)
     def _handle_api_json_error(_request: Request, exc: ApiJsonError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.payload)
+
+    install_safe_validation_handler(application)
 
     application.state.auth_token_header = "Authorization"
     application.state.auth_repository = repository or build_repository(resolved_settings)

@@ -40,6 +40,7 @@ interface ClinicalChatProps {
   apiUrl: string;
   auth: ApiAuth;
   drugSafetyMode?: boolean;
+  patientContextEnabled?: boolean;
 }
 
 const QUICK_PROMPTS = [
@@ -98,7 +99,7 @@ function honestyBadgeLabel(flagType: HonestyFlagType): string {
     case "guideline_origin_mismatch":
       return "Guideline Origin Mismatch";
     case "uncited_dose_removed":
-      return "Uncited Dose Removed";
+      return "Uncited numbers removed";
   }
 }
 
@@ -138,6 +139,7 @@ export function ClinicalChat({
   apiUrl,
   auth,
   drugSafetyMode = false,
+  patientContextEnabled = false,
 }: ClinicalChatProps) {
   const [input, setInput] = useState(
     drugSafetyMode ? "/drug Check renal dosing & contraindications for " : ""
@@ -215,6 +217,7 @@ export function ClinicalChat({
         convId,
         sessionHistory: priorHistory,
         patientContext,
+        patientContextEnabled,
         callbacks: {
           onWaking: (waking) => {
             updateMessage(convId, assistantMsgId, (prev) => ({

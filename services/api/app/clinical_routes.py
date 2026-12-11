@@ -7,17 +7,28 @@ import sys
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
-from app.auth import get_repository, get_verified_profile, require_verified_doctor
+from app.auth import (
+    ApiJsonError,
+    get_repository,
+    get_verified_profile,
+    require_verified_doctor,
+    sanitize_validation_errors,
+)
 from app.config import Settings
 from app.history_routes import get_history_store
-from app.history_store import ChatHistoryStore, persist_completed_turn
+from app.history_store import (
+    ChatHistoryStore,
+    clean_and_check_patient_context,
+    has_patient_context_marker,
+    persist_completed_turn,
+)
 from app.models import DoctorProfile
 from app.repository import DoctorAuthRepository
 
@@ -27,11 +38,19 @@ _SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(_SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(_SERVICES_ROOT))
 
-from orchestrator.models import OrchestratorRequest, OrchestratorResponse  # noqa: E402
+from orchestrator.models import (  # noqa: E402
+    ADVISORY_DISCLAIMER,
+    ChatTurn,
+    CitationMetadata,
+    HonestyFlag,
+    OrchestratorRequest,
+    RedFlagAlert,
+)
 from orchestrator.pipeline import ClinicalOrchestrator  # noqa: E402
 from orchestrator.retrieval import KnowledgeBaseWaking  # noqa: E402
 from orchestrator.retriever import HybridRetriever  # noqa: E402
 from tools.calculators import (  # noqa: E402
+    CALCULATOR_REGISTRY,
     CalculatorInfo,
     CalculatorOutput,
     list_calculators,
@@ -68,6 +87,71 @@ def _kb_waking_response(exc: KnowledgeBaseWaking) -> JSONResponse:
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"error": "knowledge_base_waking", "retry_after_s": retry_after},
         headers={"Retry-After": str(retry_after)},
+    )
+
+
+class ClinicalChatResponse(BaseModel):
+    """HTTP JSON response for `/clinical/chat` omitting unchecked classifier entities/specialty."""
+
+    answer: str
+    red_flag: RedFlagAlert = Field(default_factory=RedFlagAlert)
+    citations: list[CitationMetadata] = Field(default_factory=list)
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    retrieved_chunk_ids: list[str] = Field(default_factory=list)
+    honesty_flags: list[HonestyFlag] = Field(default_factory=list)
+    intent: Literal["clinical_qa", "drug_info", "calculator", "out_of_scope"] = "clinical_qa"
+    index_version: str = "pgvector-v1"
+    latency_ms: int = 0
+    fallback_used: bool = False
+    conv_id: str | None = None
+    history_saved: bool = False
+    disclaimer: str = ADVISORY_DISCLAIMER
+
+
+def prepare_clinical_request(
+    payload: OrchestratorRequest,
+    orchestrator: ClinicalOrchestrator,
+) -> OrchestratorRequest:
+    """Enforce D-041 entry rules before classification, retrieval, or persistence."""
+    if (
+        payload.patient_context is not None
+        and not payload.patient_context.is_empty()
+        and not bool(getattr(orchestrator, "enable_diagnosis_cds", False))
+    ):
+        raise ApiJsonError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"error": "patient_context_disabled"},
+        )
+
+    cleaned_query = clean_and_check_patient_context(payload.query)
+    if cleaned_query is None:
+        raise ApiJsonError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"error": "patient_context_in_query"},
+        )
+    if not cleaned_query:
+        raise ApiJsonError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            {"error": "empty_query"},
+        )
+
+    cleaned_history: list[ChatTurn] = []
+    for turn in payload.session_history:
+        if turn.role == "user":
+            cleaned_turn = clean_and_check_patient_context(turn.content)
+            if cleaned_turn is None or not cleaned_turn:
+                raise ApiJsonError(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    {"error": "patient_context_in_query"},
+                )
+            cleaned_history.append(turn.model_copy(update={"content": cleaned_turn}))
+        elif has_patient_context_marker(turn.content):
+            continue
+        else:
+            cleaned_history.append(turn)
+
+    return payload.model_copy(
+        update={"query": cleaned_query, "session_history": cleaned_history}
     )
 
 
@@ -127,14 +211,25 @@ def create_clinical_router() -> APIRouter:
         try:
             result = run_calculator(calculator_id, payload)
         except KeyError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Unknown calculator_id: {calculator_id}",
+            raise ApiJsonError(
+                status.HTTP_404_NOT_FOUND,
+                {"error": "unknown_calculator"},
             ) from exc
         except ValidationError as exc:
+            spec = CALCULATOR_REGISTRY.get(calculator_id.strip().lower())
+            allowed = frozenset(
+                {"body", *(spec.input_model.model_fields.keys() if spec else ())}
+            )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=exc.errors(include_url=False),
+                detail=sanitize_validation_errors(
+                    exc.errors(
+                        include_url=False,
+                        include_input=False,
+                        include_context=False,
+                    ),
+                    allowed_loc_names=allowed,
+                ),
             ) from exc
 
         latency_ms = int((time.perf_counter() - started) * 1000)
@@ -150,7 +245,7 @@ def create_clinical_router() -> APIRouter:
 
     @router.post(
         "/chat",
-        response_model=OrchestratorResponse,
+        response_model=ClinicalChatResponse,
         summary="Clinical reference chat via Bedrock + pgvector (SSE or JSON)",
     )
     def clinical_chat(
@@ -160,10 +255,11 @@ def create_clinical_router() -> APIRouter:
         history_store: Annotated[ChatHistoryStore, Depends(get_history_store)],
         orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> Any:
-        conv_id = payload.conv_id or str(uuid4())
-        if not payload.stream:
+        effective_payload = prepare_clinical_request(payload, orchestrator)
+        conv_id = effective_payload.conv_id or str(uuid4())
+        if not effective_payload.stream:
             try:
-                response = orchestrator.run(payload)
+                response = orchestrator.run(effective_payload)
             except KnowledgeBaseWaking as exc:
                 return _kb_waking_response(exc)
             flag_types = [f.flag_type for f in response.honesty_flags]
@@ -179,9 +275,9 @@ def create_clinical_router() -> APIRouter:
                 history_store,
                 sub=verified_profile.sub,
                 conv_id=conv_id,
-                question_text=payload.query,
+                question_text=effective_payload.query,
                 answer_text=response.answer,
-                specialty=payload.specialty or "General / Internal Medicine",
+                specialty=effective_payload.specialty or "General / Internal Medicine",
                 citations=response.citations,
                 cited_chunk_ids=response.cited_chunk_ids,
                 honesty_flag_codes=flag_types,
@@ -192,11 +288,23 @@ def create_clinical_router() -> APIRouter:
                 truncated=False,
                 fallback_used=response.fallback_used,
             )
-            response.conv_id = conv_id
-            response.history_saved = history_saved
-            return response
+            return ClinicalChatResponse(
+                answer=response.answer,
+                red_flag=response.red_flag,
+                citations=response.citations,
+                cited_chunk_ids=response.cited_chunk_ids,
+                retrieved_chunk_ids=response.retrieved_chunk_ids,
+                honesty_flags=response.honesty_flags,
+                intent=response.classification.intent,
+                index_version=response.index_version,
+                latency_ms=response.latency_ms,
+                fallback_used=response.fallback_used,
+                conv_id=conv_id,
+                history_saved=history_saved,
+                disclaimer=response.disclaimer,
+            )
 
-        stream_iter = iter(orchestrator.stream_chat(payload))
+        stream_iter = iter(orchestrator.stream_chat(effective_payload))
         buffered_events: list[dict[str, Any]] = []
         try:
             for item in stream_iter:
@@ -243,9 +351,9 @@ def create_clinical_router() -> APIRouter:
                         history_store,
                         sub=verified_profile.sub,
                         conv_id=conv_id,
-                        question_text=payload.query,
+                        question_text=effective_payload.query,
                         answer_text="".join(gated_tokens),
-                        specialty=payload.specialty or "General / Internal Medicine",
+                        specialty=effective_payload.specialty or "General / Internal Medicine",
                         citations=citations_meta,
                         cited_chunk_ids=cited_chunk_ids,
                         honesty_flag_codes=flag_types,

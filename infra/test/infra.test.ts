@@ -1,3 +1,6 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as cdk from 'aws-cdk-lib/core';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import * as cxapi from 'aws-cdk-lib/cx-api';
@@ -590,5 +593,32 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
     template.hasOutput('HttpApiUrl', {});
     template.hasOutput('CognitoUserPoolId', {});
     template.hasOutput('CognitoClientId', {});
+  });
+
+  test('writes patientContextEnabled: false into runtime config.json in DeployWebAssets', () => {
+    const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'docpedia-cdk-cfg-'));
+    try {
+      const app = new cdk.App({
+        outdir,
+        context: { [cxapi.BUNDLING_STACKS]: [] },
+      });
+      new InfraStack(app, 'DocPediaCfgCheckStack', {
+        env: { account: '718205845785', region: 'ap-south-1' },
+      });
+      const assembly = app.synth();
+      const assetDirs = fs
+        .readdirSync(assembly.directory)
+        .filter((name) => name.startsWith('asset.'));
+      const cfgFiles = assetDirs
+        .map((dir) => path.join(assembly.directory, dir, 'config.json'))
+        .filter((filePath) => fs.existsSync(filePath));
+      expect(cfgFiles.length).toBeGreaterThanOrEqual(1);
+      const parsed = JSON.parse(fs.readFileSync(cfgFiles[0], 'utf-8')) as {
+        patientContextEnabled?: unknown;
+      };
+      expect(parsed.patientContextEnabled).toBe(false);
+    } finally {
+      fs.rmSync(outdir, { recursive: true, force: true });
+    }
   });
 });

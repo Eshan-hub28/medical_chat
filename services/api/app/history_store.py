@@ -7,9 +7,11 @@ import json
 import logging
 import re
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 from uuid import uuid4
 
@@ -21,6 +23,12 @@ from app.models import (
     HistoryListResponse,
     HistoryTurn,
 )
+
+_SERVICES_ROOT = Path(__file__).resolve().parents[2]
+if str(_SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SERVICES_ROOT))
+
+from orchestrator.guardrails import normalize_safety_text  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -39,11 +47,17 @@ UUID_V4_PATTERN = (
 UUID_V4_RE = re.compile(UUID_V4_PATTERN)
 _PATIENT_CONTEXT_PREFIX_RE = re.compile(
     r"^\s*(?:"
-    r"(?:\[Patient context:[^\]]*\]\s*)+"
+    r"(?:\[Patient context:[^\[\]]*\]\s*)+"
     r"|(?:<patient_context>.*?</patient_context>\s*)+"
     r"|(?:Patient context:\s*[^\n]*(?:\n+|$))"
     r")+",
     re.IGNORECASE | re.DOTALL,
+)
+_PATIENT_CONTEXT_DETECT_RE = re.compile(
+    r"<\s*/?\s*patient[\s_\-]*context"
+    r"|patient[\s_\-]*context\s*[\]:=;>\-\u2013\u2014]"
+    r"|(?:[*_]*\[\s*[^\[\]:\n]*\b(?:pt|patient|context|details)\b[^\[\]:\n]*:)",
+    re.IGNORECASE,
 )
 
 
@@ -59,6 +73,21 @@ def strip_patient_context(question_text: str) -> str:
     """Remove any structured patient-context prefix before persisting to history (D-039)."""
     cleaned = _PATIENT_CONTEXT_PREFIX_RE.sub("", question_text or "")
     return cleaned.strip()
+
+
+def has_patient_context_marker(text: str) -> bool:
+    """Detect patient-context markers after G3 normalization (G6)."""
+    normalized = normalize_safety_text(text or "")
+    return bool(_PATIENT_CONTEXT_DETECT_RE.search(normalized))
+
+
+def clean_and_check_patient_context(text: str) -> str | None:
+    """Strip legacy prefix, G3-normalize, and return None if patient context persists (G6)."""
+    stripped = strip_patient_context(text)
+    cleaned = normalize_safety_text(stripped).strip()
+    if _PATIENT_CONTEXT_DETECT_RE.search(cleaned):
+        return None
+    return cleaned
 
 
 def derive_conversation_title(question_text: str) -> str:

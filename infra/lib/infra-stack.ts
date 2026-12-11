@@ -729,6 +729,7 @@ export class InfraStack extends cdk.Stack {
           region: this.region,
           cognitoUserPoolId: userPool.userPoolId,
           cognitoClientId: userPoolClient.userPoolClientId,
+          patientContextEnabled: false,
         }),
       ],
       destinationBucket: webBucket,

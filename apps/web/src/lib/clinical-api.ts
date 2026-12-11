@@ -17,6 +17,7 @@ import type {
   PatientContext,
   RedFlagAlert,
   ReviewerDoctorProfile,
+  StructuredPatientContextPayload,
 } from "@/lib/clinical-types";
 
 export interface StreamCallbacks {
@@ -36,23 +37,74 @@ export interface StreamCallbacks {
   }) => void;
 }
 
+function splitBoundedContextList(
+  raw: string,
+  maxItems: number,
+  maxItemChars: number
+): string[] {
+  return raw
+    .split(/[,;\r\n]+/)
+    .map((item) => item.trim().slice(0, maxItemChars).trim())
+    .filter((item) => item.length > 0)
+    .slice(0, maxItems);
+}
+
 /**
- * Formats non-identifying clinical patient context for the LLM prompt ONLY
- * (never written to non-PHI audit logs).
+ * Builds structured non-identifying clinical patient context ONLY when runtime
+ * `patientContextEnabled` is true (D-041). Never prepended onto `query`.
  */
-export function formatPatientContextPrefix(ctx: PatientContext): string {
-  const parts: string[] = [];
-  if (ctx.age.trim()) parts.push(`Age ${ctx.age.trim()}y`);
-  if (ctx.sex) parts.push(`Sex ${ctx.sex}`);
-  if (ctx.weight_kg.trim()) parts.push(`Weight ${ctx.weight_kg.trim()} kg`);
-  if (ctx.pregnancy) parts.push("Pregnant");
-  if (ctx.egfr.trim()) parts.push(`eGFR ${ctx.egfr.trim()} mL/min/1.73m2`);
-  if (ctx.allergies.trim()) parts.push(`Allergies: ${ctx.allergies.trim()}`);
-  if (ctx.current_meds.trim()) parts.push(`Current meds: ${ctx.current_meds.trim()}`);
-  if (parts.length === 0) {
-    return "";
+export function buildPatientContextPayload(
+  ctx: PatientContext
+): StructuredPatientContextPayload | undefined {
+  const payload: StructuredPatientContextPayload = {};
+
+  const ageTrim = ctx.age.trim();
+  if (ageTrim) {
+    const parsedAge = Number(ageTrim);
+    if (Number.isFinite(parsedAge)) {
+      payload.age_years = Math.min(120, Math.max(0, Math.round(parsedAge)));
+    }
   }
-  return `[Patient context: ${parts.join("; ")}] `;
+
+  if (ctx.sex === "female" || ctx.sex === "male" || ctx.sex === "other") {
+    payload.sex = ctx.sex;
+  }
+
+  const weightTrim = ctx.weight_kg.trim();
+  if (weightTrim) {
+    const parsedWeight = Number(weightTrim);
+    if (Number.isFinite(parsedWeight)) {
+      payload.weight_kg = Math.min(400, Math.max(0.5, parsedWeight));
+    }
+  }
+
+  if (
+    ctx.pregnancy === "not_pregnant" ||
+    ctx.pregnancy === "pregnant" ||
+    ctx.pregnancy === "breastfeeding"
+  ) {
+    payload.pregnancy = ctx.pregnancy;
+  }
+
+  const allergies = splitBoundedContextList(ctx.allergies, 20, 60);
+  if (allergies.length > 0) {
+    payload.allergies = allergies;
+  }
+
+  const egfrTrim = ctx.egfr.trim();
+  if (egfrTrim) {
+    const parsedEgfr = Number(egfrTrim);
+    if (Number.isFinite(parsedEgfr)) {
+      payload.egfr = Math.min(200, Math.max(0, parsedEgfr));
+    }
+  }
+
+  const medications = splitBoundedContextList(ctx.current_meds, 30, 80);
+  if (medications.length > 0) {
+    payload.medications = medications;
+  }
+
+  return Object.keys(payload).length > 0 ? payload : undefined;
 }
 
 export type ApiAuth = string | CognitoSessionContext;
@@ -63,6 +115,9 @@ function jsonContentHeaders(): Record<string, string> {
 
 async function formatHttpError(res: Response, fallbackPrefix: string): Promise<string> {
   const errBody = await res.json().catch(() => null);
+  if (res.status === 422 && errBody?.error === "patient_context_in_query") {
+    return "Patient details can't be sent to DocPedia yet. Remove the patient-context text and ask again.";
+  }
   if (res.status === 403 && errBody?.error === "group_missing") {
     return "Your approval is recorded. Please sign out and sign in again.";
   }
@@ -270,18 +325,22 @@ export async function streamClinicalChat(params: {
   convId?: string;
   sessionHistory: Array<{ role: "user" | "assistant"; content: string }>;
   patientContext: PatientContext;
+  patientContextEnabled?: boolean;
   callbacks: StreamCallbacks;
 }): Promise<void> {
-  const contextualQuery = `${formatPatientContextPrefix(params.patientContext)}${params.query.trim()}`
-    .trim()
-    .slice(0, 4000);
+  const cleanQuery = params.query.trim().slice(0, 4000);
   const sanitizedHistory = sanitizeSessionHistory(params.sessionHistory);
+  const structuredPatientContext =
+    params.patientContextEnabled === true
+      ? buildPatientContextPayload(params.patientContext)
+      : undefined;
   const requestBody = (stream: boolean) =>
     JSON.stringify({
-      query: contextualQuery,
+      query: cleanQuery,
       specialty: params.specialty,
       ...(params.convId ? { conv_id: params.convId } : {}),
       session_history: sanitizedHistory,
+      ...(structuredPatientContext ? { patient_context: structuredPatientContext } : {}),
       stream,
     });
 

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.auth import get_current_doctor
@@ -361,3 +362,797 @@ def test_clinical_chat_returns_503_retry_after_20_when_knowledge_base_waking(
     assert resp_sse.status_code == 503
     assert resp_sse.headers["retry-after"] == "20"
     assert resp_sse.json() == {"error": "knowledge_base_waking", "retry_after_s": 20}
+
+
+def _seed_d041_apps(
+    tmp_path: Path,
+    *,
+    enable_diagnosis_cds: bool = False,
+) -> tuple[
+    TestClient,
+    TestClient,
+    SqliteDoctorAuthRepository,
+    Any,
+    list[str],
+    list[str],
+    list[str],
+]:
+    from app.history_store import SqliteChatHistoryStore
+    from app.stream_main import create_stream_app
+
+    classify_queries: list[str] = []
+    retrieve_queries: list[str] = []
+    answer_prompts: list[str] = []
+
+    class _SpyBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                classify_queries.append(kwargs["messages"][0]["content"][0]["text"])
+                return {
+                    "output": {
+                        "message": {
+                            "content": [
+                                {
+                                    "text": (
+                                        '{"intent": "drug_info", "specialty": "diabetology", '
+                                        '"entities": ["metformin", "SECRET_ENTITY"]}'
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                }
+            answer_prompts.append(kwargs["messages"][-1]["content"][0]["text"])
+            return {
+                "output": {
+                    "message": {
+                        "content": [{"text": "Avoid metformin below eGFR 30 mL/min [c_icmr_1]."}]
+                    }
+                }
+            }
+
+        def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+            answer_prompts.append(kwargs["messages"][-1]["content"][0]["text"])
+            return {
+                "stream": [
+                    {
+                        "contentBlockDelta": {
+                            "delta": {"text": "Avoid metformin below eGFR 30 mL/min [c_icmr_1]."}
+                        }
+                    }
+                ]
+            }
+
+    chunks = [
+        CitationMetadata(
+            chunk_id="c_icmr_1",
+            source_id="src_icmr",
+            source_org="ICMR",
+            title="ICMR Diabetes Guidelines",
+            year=2024,
+            evidence_tier=1,
+            source_url="https://icmr.gov.in/dm",
+            parent_section="Renal Dosing",
+            needs_freshness_review=False,
+            is_expired=False,
+            text="Contraindicated below eGFR 30 mL/min.",
+            region="India",
+            score=0.05,
+        )
+    ]
+
+    def _fetch(q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+        retrieve_queries.append(q)
+        return chunks, "idx-d041"
+
+    db_file = str(tmp_path / "d041.db")
+    repo = SqliteDoctorAuthRepository(db_file)
+    hist = SqliteChatHistoryStore(db_file)
+    sub = "doc-d041-1"
+    identity = DoctorIdentity(
+        sub=sub,
+        email="doc.d041@hospital.in",
+        full_name="Dr. D041",
+        groups=["VerifiedDoctor"],
+    )
+    repo.submit_verification(
+        sub=sub,
+        email=identity.email,
+        full_name="Dr. D041",
+        nmc_registration_no="KMC-77661",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=sub,
+        reviewer_sub="admin-1",
+        decision="VERIFIED",
+        reason="Verified",
+    )
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_fetch),
+        bedrock_client=_SpyBedrock(),
+        enable_diagnosis_cds=enable_diagnosis_cds,
+    )
+    settings = Settings(enable_diagnosis_cds="true" if enable_diagnosis_cds else "false")
+    api_app = create_app(settings, repository=repo, orchestrator=orch, history_store=hist)
+    stream_app = create_stream_app(
+        settings, repository=repo, orchestrator=orch, history_store=hist
+    )
+    api_app.dependency_overrides[get_current_doctor] = lambda: identity
+    stream_app.dependency_overrides[get_current_doctor] = lambda: identity
+    return (
+        TestClient(api_app),
+        TestClient(stream_app),
+        repo,
+        hist,
+        classify_queries,
+        retrieve_queries,
+        answer_prompts,
+    )
+
+
+def test_gap31_clinical_chat_json_omits_classification_entities_and_specialty(
+    tmp_path: Path,
+) -> None:
+    api_client, _, _, _, _, _, _ = _seed_d041_apps(tmp_path)
+    resp = api_client.post(
+        "/clinical/chat",
+        json={"query": "Metformin eGFR cutoff", "stream": False},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["intent"] == "drug_info"
+    assert "classification" not in body
+    assert "entities" not in body
+    assert "specialty" not in body
+    assert "SECRET_ENTITY" not in resp.text
+
+
+def test_d041_patient_context_disabled_by_default_and_prefix_stripped_all_three_paths(
+    tmp_path: Path,
+) -> None:
+    api_client, stream_client, _, _, classify_q, retrieve_q, answer_prompts = _seed_d041_apps(
+        tmp_path, enable_diagnosis_cds=False
+    )
+
+    # 1. With ENABLE_DIAGNOSIS_CDS=false, non-empty patient_context -> 422 on all 3 paths
+    ctx_payload = {"age_years": 58, "sex": "female", "egfr": 42}
+    for client, stream_flag in (
+        (api_client, False),
+        (api_client, True),
+        (stream_client, True),
+    ):
+        url = "/clinical/chat" if client is api_client else "/api/chat/stream"
+        r = client.post(
+            url,
+            json={"query": "Metformin dose", "patient_context": ctx_payload, "stream": stream_flag},
+        )
+        assert r.status_code == 422
+        assert r.json() == {"error": "patient_context_disabled"}
+
+    # 2. Leading "[Patient context: ...] " prefix with empty remaining query -> 422 on all 3 paths
+    for client, stream_flag in (
+        (api_client, False),
+        (api_client, True),
+        (stream_client, True),
+    ):
+        url = "/clinical/chat" if client is api_client else "/api/chat/stream"
+        r = client.post(
+            url,
+            json={"query": "[Patient context: Age 58y; Pregnant]   ", "stream": stream_flag},
+        )
+        assert r.status_code == 422
+        assert r.json() == {"error": "empty_query"}
+
+    # 3. Leading "[Patient context: ...] Question" strips prefix BEFORE classify/retrieve/prompt
+    for idx, (client, stream_flag) in enumerate(
+        [(api_client, False), (api_client, True), (stream_client, True)]
+    ):
+        url = "/clinical/chat" if client is api_client else "/api/chat/stream"
+        r = client.post(
+            url,
+            json={
+                "query": f"[Patient context: SecretAllergy99] Real question #{idx}",
+                "stream": stream_flag,
+            },
+        )
+        assert r.status_code == 200
+
+    assert all("SecretAllergy99" not in q for q in classify_q)
+    assert all("SecretAllergy99" not in q for q in retrieve_q)
+    assert all("SecretAllergy99" not in p for p in answer_prompts)
+
+
+def test_d041_strict_validation_handler_strips_input_and_ctx_on_both_apps(
+    tmp_path: Path,
+) -> None:
+    api_client, stream_client, _, _, _, _, _ = _seed_d041_apps(
+        tmp_path, enable_diagnosis_cds=True
+    )
+
+    secret_bad_value = "PRIVATE_SENSITIVE_TOKEN_XYZ"
+    for client, url in (
+        (api_client, "/clinical/chat"),
+        (stream_client, "/api/chat/stream"),
+    ):
+        # Unknown field on OrchestratorRequest -> 422
+        r_extra_req = client.post(
+            url, json={"query": "Metformin dose", "unexpected_top_key": secret_bad_value}
+        )
+        assert r_extra_req.status_code == 422
+        assert secret_bad_value not in r_extra_req.text
+        assert '"input"' not in r_extra_req.text
+        assert '"ctx"' not in r_extra_req.text
+
+        # Unknown field + out-of-range + bad string inside patient_context -> 422 without echo
+        r_bad_ctx = client.post(
+            url,
+            json={
+                "query": "Metformin dose",
+                "patient_context": {
+                    "age_years": secret_bad_value,
+                    "allergies": [secret_bad_value],
+                    "extra_nested": secret_bad_value,
+                },
+            },
+        )
+        assert r_bad_ctx.status_code == 422
+        assert secret_bad_value not in r_bad_ctx.text
+        assert '"input"' not in r_bad_ctx.text
+        assert '"ctx"' not in r_bad_ctx.text
+
+
+def test_d041_enabled_patient_context_reaches_prompt_only_never_history_logs_audit_or_responses(
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    import logging
+    from uuid import uuid4
+
+    caplog.set_level(logging.DEBUG)
+    api_client, stream_client, repo, _, classify_q, retrieve_q, answer_prompts = _seed_d041_apps(
+        tmp_path, enable_diagnosis_cds=True
+    )
+
+    conv_json = str(uuid4())
+    conv_stream = str(uuid4())
+    ctx = {
+        "age_years": 64,
+        "sex": "female",
+        "weight_kg": 61.0,
+        "pregnancy": "breastfeeding",
+        "allergies": ["Sulfa-CTX-SECRET"],
+        "egfr": 36.0,
+        "medications": ["Glyburide-CTX-SECRET"],
+    }
+
+    r_json = api_client.post(
+        "/clinical/chat",
+        json={
+            "query": "Renal adjustment check",
+            "conv_id": conv_json,
+            "patient_context": ctx,
+            "stream": False,
+        },
+    )
+    assert r_json.status_code == 200
+    assert "Sulfa-CTX-SECRET" not in r_json.text
+    assert "Glyburide-CTX-SECRET" not in r_json.text
+
+    r_stream = stream_client.post(
+        "/api/chat/stream",
+        json={
+            "query": "Renal adjustment stream check",
+            "conv_id": conv_stream,
+            "patient_context": ctx,
+        },
+    )
+    assert r_stream.status_code == 200
+    assert "Sulfa-CTX-SECRET" not in r_stream.text
+    assert "Glyburide-CTX-SECRET" not in r_stream.text
+
+    # Prompt received context on both calls; classifier and retriever did NOT
+    assert len(answer_prompts) == 2
+    for prompt_txt in answer_prompts:
+        assert "Patient details entered by the doctor (not verified):" in prompt_txt
+        assert "Sulfa-CTX-SECRET" in prompt_txt
+        assert "Glyburide-CTX-SECRET" in prompt_txt
+
+    assert all("Sulfa-CTX-SECRET" not in q for q in classify_q)
+    assert all("Sulfa-CTX-SECRET" not in q for q in retrieve_q)
+
+    # History, audit, and logs never contain patient_context fields
+    for cid in (conv_json, conv_stream):
+        hist_detail = api_client.get(f"/history/{cid}")
+        assert hist_detail.status_code == 200
+        assert "Sulfa-CTX-SECRET" not in hist_detail.text
+        assert "Glyburide-CTX-SECRET" not in hist_detail.text
+
+    audits = repo.list_clinical_audit_events("doc-d041-1")
+    assert len(audits) == 2
+    for audit in audits:
+        dumped = audit.model_dump_json()
+        assert "Sulfa-CTX-SECRET" not in dumped
+        assert "Glyburide-CTX-SECRET" not in dumped
+
+    assert "Sulfa-CTX-SECRET" not in caplog.text
+    assert "Glyburide-CTX-SECRET" not in caplog.text
+
+
+def test_f6_patient_context_evasion_attempts_and_user_history_rejected_across_all_three_paths(
+    tmp_path: Path,
+) -> None:
+    from app.history_store import SqliteChatHistoryStore
+    from app.stream_main import create_stream_app
+
+    classify_calls: list[str] = []
+    retrieve_calls: list[str] = []
+    save_calls: list[str] = []
+
+    class _CountingBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                classify_calls.append("called")
+                return {"output": {"message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}}}
+            return {"output": {"message": {"content": [{"text": "Safe [c1]."}]}}}
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"stream": [{"contentBlockDelta": {"delta": {"text": "Safe [c1]."}}}]}
+
+    class _SpyHistoryStore(SqliteChatHistoryStore):
+        def save_turn(self, **kwargs: Any) -> Any:
+            save_calls.append("saved")
+            return super().save_turn(**kwargs)
+
+    def _fetch(_q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+        retrieve_calls.append("retrieved")
+        return [], "v1"
+
+    db_file = str(tmp_path / "f6.db")
+    repo = SqliteDoctorAuthRepository(db_file)
+    hist = _SpyHistoryStore(db_file)
+    sub = "doc-f6"
+    identity = DoctorIdentity(
+        sub=sub, email="f6@hospital.in", full_name="Dr. F6", groups=["VerifiedDoctor"]
+    )
+    repo.submit_verification(
+        sub=sub,
+        email=identity.email,
+        full_name="Dr. F6",
+        nmc_registration_no="KMC-88123",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=sub, reviewer_sub="admin-1", decision="VERIFIED", reason="ok"
+    )
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_fetch),
+        bedrock_client=_CountingBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    api_app = create_app(Settings(), repository=repo, orchestrator=orch, history_store=hist)
+    stream_app = create_stream_app(
+        Settings(), repository=repo, orchestrator=orch, history_store=hist
+    )
+    api_app.dependency_overrides[get_current_doctor] = lambda: identity
+    stream_app.dependency_overrides[get_current_doctor] = lambda: identity
+    api_client = TestClient(api_app)
+    stream_client = TestClient(stream_app)
+
+    bad_payloads = [
+        {"query": "[Patient context: meds [aspirin] 75 mg] dose?"},
+        {"query": "\u200b[Patient context: 60y] dose?"},
+        {"query": "[Pat\u200bient context: 60y] dose?"},
+        {"query": "[ Patient context: 60y] dose?"},
+        {"query": "**[Patient context: 60y]** dose?"},
+        {"query": "[Patient-context: 60y] dose?"},
+        {
+            "query": "What is the target dose?",
+            "session_history": [
+                {"role": "user", "content": "[Patient-context: 60y] earlier ask"}
+            ],
+        },
+        {
+            "query": "What is the target dose?",
+            "session_history": [
+                {"role": "user", "content": "[Patient context: 60y]"}
+            ],
+        },
+    ]
+
+    for payload in bad_payloads:
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r = client.post(path, json={**payload, "stream": stream_val})
+            assert r.status_code == 422, f"Expected 422 for {payload} on {path} stream={stream_val}"
+            assert r.json() == {"error": "patient_context_in_query"}
+
+    assert classify_calls == []
+    assert retrieve_calls == []
+    assert save_calls == []
+
+    # Assistant turn containing "[Patient-context: 60y]" is silently dropped (G6) and succeeds
+    r_assistant_ok = api_client.post(
+        "/clinical/chat",
+        json={
+            "query": "Follow up question",
+            "session_history": [
+                {"role": "assistant", "content": "Note [Patient-context: 60y] unchanged"}
+            ],
+            "stream": False,
+        },
+    )
+    assert r_assistant_ok.status_code == 200
+
+
+def test_g6_patient_context_colon_and_bracket_rules_and_assistant_turn_dropped(
+    tmp_path: Path,
+) -> None:
+    from app.history_store import SqliteChatHistoryStore
+    from app.stream_main import create_stream_app
+
+    captured_messages: list[list[dict[str, Any]]] = []
+
+    class _CapturingBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}}}
+            captured_messages.append(kwargs["messages"])
+            return {"output": {"message": {"content": [{"text": "Safe answer [c1]."}]}}}
+
+        def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+            captured_messages.append(kwargs["messages"])
+            return {"stream": [{"contentBlockDelta": {"delta": {"text": "Safe answer [c1]."}}}]}
+
+    def _fetch(_q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+        return [
+            CitationMetadata(
+                chunk_id="c1",
+                source_id="src-1",
+                source_org="openFDA",
+                title="Metformin",
+                specialty="diabetology",
+                region="USA",
+                year=2024,
+                evidence_tier=2,
+                evidence_grade="high",
+                license="Public Domain",
+                commercial_use=True,
+                text="Avoid metformin below eGFR 30.",
+            )
+        ], "v1"
+
+    db_file = str(tmp_path / "g6.db")
+    repo = SqliteDoctorAuthRepository(db_file)
+    hist = SqliteChatHistoryStore(db_file)
+    sub = "doc-g6"
+    identity = DoctorIdentity(
+        sub=sub, email="g6@hospital.in", full_name="Dr. G6", groups=["VerifiedDoctor"]
+    )
+    repo.submit_verification(
+        sub=sub,
+        email=identity.email,
+        full_name="Dr. G6",
+        nmc_registration_no="KMC-88991",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=sub, reviewer_sub="admin-1", decision="VERIFIED", reason="ok"
+    )
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_fetch),
+        bedrock_client=_CapturingBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    api_app = create_app(Settings(), repository=repo, orchestrator=orch, history_store=hist)
+    stream_app = create_stream_app(
+        Settings(), repository=repo, orchestrator=orch, history_store=hist
+    )
+    api_app.dependency_overrides[get_current_doctor] = lambda: identity
+    stream_app.dependency_overrides[get_current_doctor] = lambda: identity
+    api_client = TestClient(api_app)
+    stream_client = TestClient(stream_app)
+
+    for bad_query in (
+        "[Pt context: 60y] dose?",
+        "[Patient details: 60y, eGFR 25] dose?",
+        "[Context: 60y] dose?",
+        "patient\u00adcontext: 60y dose?",
+    ):
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r = client.post(path, json={"query": bad_query, "stream": stream_val})
+            assert r.status_code == 422, f"Expected 422 for {bad_query!r}"
+            assert r.json() == {"error": "patient_context_in_query"}
+
+    # Normal clinical question mentioning "patient context" without a colon is allowed
+    for client, path, stream_val in (
+        (api_client, "/clinical/chat", False),
+        (stream_client, "/api/chat/stream", True),
+    ):
+        r_ok = client.post(
+            path,
+            json={
+                "query": "How does patient context change dosing?",
+                "stream": stream_val,
+            },
+        )
+        assert r_ok.status_code == 200
+
+    # Assistant turn with "[Patient context: 60y]" is dropped silently and never sent to Bedrock
+    captured_messages.clear()
+    for client, path, stream_val in (
+        (api_client, "/clinical/chat", False),
+        (stream_client, "/api/chat/stream", True),
+    ):
+        r_hist = client.post(
+            path,
+            json={
+                "query": "Follow up question",
+                "session_history": [
+                    {"role": "assistant", "content": "[Patient context: 60y]"},
+                    {"role": "user", "content": "Prior valid question"},
+                ],
+                "stream": stream_val,
+            },
+        )
+        assert r_hist.status_code == 200
+
+    assert len(captured_messages) == 2
+    for sent_msgs in captured_messages:
+        serialized = json.dumps(sent_msgs)
+        assert "[Patient context: 60y]" not in serialized
+        assert "60y" not in serialized
+        assert "Prior valid question" in serialized
+
+
+def test_g7_calculator_422_sanitizes_extra_keys_and_drops_msg_input_ctx(
+    tmp_path: Path,
+) -> None:
+    api_client, _, _, _, _, _, _ = _seed_d041_apps(tmp_path)
+    pii_key = "Ramesh Kumar 9876543210"
+    resp = api_client.post("/clinical/calculators/bmi", json={pii_key: 1})
+    assert resp.status_code == 422
+    assert pii_key not in resp.text
+    detail = resp.json()["detail"]
+    assert detail == [
+        {"loc": ["weight_kg"], "type": "missing"},
+        {"loc": ["height_cm"], "type": "missing"},
+        {"loc": ["<extra>"], "type": "extra_forbidden"},
+    ]
+    for entry in detail:
+        assert "msg" not in entry
+        assert "input" not in entry
+        assert "ctx" not in entry
+
+    # Valid field name is preserved while msg/input/ctx and bad value are stripped
+    resp_field = api_client.post(
+        "/clinical/calculators/bmi",
+        json={"weight_kg": "SECRET_BAD_WEIGHT", "height_cm": 170},
+    )
+    assert resp_field.status_code == 422
+    assert "SECRET_BAD_WEIGHT" not in resp_field.text
+    field_detail = resp_field.json()["detail"]
+    assert field_detail == [{"loc": ["weight_kg"], "type": "float_parsing"}]
+    for entry in field_detail:
+        assert "msg" not in entry
+        assert "input" not in entry
+        assert "ctx" not in entry
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("false", False),
+        ("False", False),
+        ("0", False),
+        ("no", False),
+        ("yes", False),
+        ("on", False),
+        ("1", False),
+        ("y", False),
+        ("t", False),
+        ("TRUE", False),
+        ("True", False),
+        ("ture", False),
+        ("true", True),
+        (" true ", True),
+    ],
+)
+def test_f7_settings_enable_diagnosis_cds_env_parsing(
+    monkeypatch: Any, raw_value: str | None, expected: bool
+) -> None:
+    if raw_value is None:
+        monkeypatch.delenv("ENABLE_DIAGNOSIS_CDS", raising=False)
+    else:
+        monkeypatch.setenv("ENABLE_DIAGNOSIS_CDS", raw_value)
+    cfg = Settings()
+    assert cfg.enable_diagnosis_cds is expected
+
+
+def test_f8_validation_handler_sanitizes_extra_keys_and_calculator_errors_hide_details(
+    tmp_path: Path,
+) -> None:
+    api_client, stream_client, _, _, _, _, _ = _seed_d041_apps(
+        tmp_path, enable_diagnosis_cds=True
+    )
+
+    pii_key = "Ramesh Kumar 9876543210"
+    for client, path in (
+        (api_client, "/clinical/chat"),
+        (stream_client, "/api/chat/stream"),
+    ):
+        r_extra = client.post(path, json={"query": "Metformin dose", pii_key: "secret"})
+        assert r_extra.status_code == 422
+        assert pii_key not in r_extra.text
+        assert "secret" not in r_extra.text
+        assert '"<extra>"' in r_extra.text
+        assert '"input"' not in r_extra.text
+        assert '"ctx"' not in r_extra.text
+
+    # Calculator 404 returns fixed JSON without echoing unknown calculator_id
+    r_calc_404 = api_client.post("/clinical/calculators/RameshSecretCalc99", json={"weight_kg": 70})
+    assert r_calc_404.status_code == 404
+    assert r_calc_404.json() == {"error": "unknown_calculator"}
+    assert "RameshSecretCalc99" not in r_calc_404.text
+
+    # Calculator 422 omits input & ctx values
+    r_calc_422 = api_client.post(
+        "/clinical/calculators/bmi",
+        json={"weight_kg": "SECRET_CALC_BAD_INPUT", "height_cm": -10},
+    )
+    assert r_calc_422.status_code == 422
+    assert "SECRET_CALC_BAD_INPUT" not in r_calc_422.text
+    assert '"input"' not in r_calc_422.text
+    assert '"ctx"' not in r_calc_422.text
+
+
+def test_h2_and_h5_patient_context_delimiters_tags_fillers_and_assistant_drops(
+    tmp_path: Path,
+) -> None:
+    from app.history_store import SqliteChatHistoryStore
+    from app.stream_main import create_stream_app
+
+    captured_messages: list[list[dict[str, Any]]] = []
+
+    class _CapturingBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}}}
+            captured_messages.append(kwargs["messages"])
+            return {"output": {"message": {"content": [{"text": "Safe answer [c1]."}]}}}
+
+        def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+            captured_messages.append(kwargs["messages"])
+            return {"stream": [{"contentBlockDelta": {"delta": {"text": "Safe answer [c1]."}}}]}
+
+    def _fetch(_q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+        return [
+            CitationMetadata(
+                chunk_id="c1",
+                source_id="src-1",
+                source_org="openFDA",
+                title="Metformin",
+                specialty="diabetology",
+                region="USA",
+                year=2024,
+                evidence_tier=2,
+                evidence_grade="high",
+                license="Public Domain",
+                commercial_use=True,
+                text="Avoid metformin below eGFR 30.",
+            )
+        ], "v1"
+
+    db_file = str(tmp_path / "h2.db")
+    repo = SqliteDoctorAuthRepository(db_file)
+    hist = SqliteChatHistoryStore(db_file)
+    sub = "doc-h2"
+    identity = DoctorIdentity(
+        sub=sub, email="h2@hospital.in", full_name="Dr. H2", groups=["VerifiedDoctor"]
+    )
+    repo.submit_verification(
+        sub=sub,
+        email=identity.email,
+        full_name="Dr. H2",
+        nmc_registration_no="KMC-88992",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=sub, reviewer_sub="admin-1", decision="VERIFIED", reason="ok"
+    )
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_fetch),
+        bedrock_client=_CapturingBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    api_app = create_app(Settings(), repository=repo, orchestrator=orch, history_store=hist)
+    stream_app = create_stream_app(
+        Settings(), repository=repo, orchestrator=orch, history_store=hist
+    )
+    api_app.dependency_overrides[get_current_doctor] = lambda: identity
+    stream_app.dependency_overrides[get_current_doctor] = lambda: identity
+    api_client = TestClient(api_app)
+    stream_client = TestClient(stream_app)
+
+    bad_inputs = (
+        "metformin dose? <patient_context>age 60, eGFR 25</patient_context>",
+        "metformin dose? [Patient context] 60y eGFR 25",
+        "Patient context - 60y, eGFR 25. dose?",
+        "Patient context = 60y",
+        "Patient context; 60y",
+        "patient\u3164context: 60y",
+    )
+    for bad in bad_inputs:
+        for payload in (
+            {"query": bad},
+            {
+                "query": "What is the target dose?",
+                "session_history": [{"role": "user", "content": bad}],
+            },
+        ):
+            for client, path, stream_val in (
+                (api_client, "/clinical/chat", False),
+                (api_client, "/clinical/chat", True),
+                (stream_client, "/api/chat/stream", True),
+            ):
+                r = client.post(path, json={**payload, "stream": stream_val})
+                assert r.status_code == 422, f"Expected 422 for {payload!r} on {path}"
+                assert r.json() == {"error": "patient_context_in_query"}
+
+    # Still allowed without delimiters/tags
+    for client, path, stream_val in (
+        (api_client, "/clinical/chat", False),
+        (stream_client, "/api/chat/stream", True),
+    ):
+        r_ok = client.post(
+            path,
+            json={
+                "query": "How does patient context change dosing?",
+                "stream": stream_val,
+            },
+        )
+        assert r_ok.status_code == 200
+
+    # Assistant turns matching tag/delimiter patterns are silently dropped before model call
+    for bad_assistant in (
+        "<patient_context>age 60, eGFR 25, warfarin</patient_context>",
+        "Patient context - 60y, eGFR 25, warfarin",
+    ):
+        captured_messages.clear()
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r_hist = client.post(
+                path,
+                json={
+                    "query": "Follow up question",
+                    "session_history": [
+                        {"role": "assistant", "content": bad_assistant},
+                        {"role": "user", "content": "Prior clean question"},
+                    ],
+                    "stream": stream_val,
+                },
+            )
+            assert r_hist.status_code == 200
+
+        assert len(captured_messages) == 2
+        for sent_msgs in captured_messages:
+            serialized = json.dumps(sent_msgs)
+            assert "warfarin" not in serialized
+            assert "60y" not in serialized
+            assert "Prior clean question" in serialized

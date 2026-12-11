@@ -62,13 +62,7 @@ export interface OrchestratorResponse {
   red_flag: RedFlagAlert;
   citations: CitationMetadata[];
   honesty_flags: HonestyFlag[];
-  classification?: {
-    intent: string;
-    specialty: string;
-    entities: string[];
-    calculator_hint?: string | null;
-    diagnosis_cds_blocked?: boolean;
-  };
+  intent?: string;
   index_version: string;
   latency_ms: number;
   fallback_used: boolean;
@@ -164,14 +158,30 @@ export interface HistoryDeleteResponse {
   deleted_count: number;
 }
 
+export type PatientPregnancyStatus =
+  | ""
+  | "not_pregnant"
+  | "pregnant"
+  | "breastfeeding";
+
 export interface PatientContext {
   age: string;
   sex: "" | "female" | "male" | "other";
   weight_kg: string;
-  pregnancy: boolean;
+  pregnancy: PatientPregnancyStatus;
   allergies: string;
   egfr: string;
   current_meds: string;
+}
+
+export interface StructuredPatientContextPayload {
+  age_years?: number;
+  sex?: "female" | "male" | "other";
+  weight_kg?: number;
+  pregnancy?: "not_pregnant" | "pregnant" | "breastfeeding";
+  allergies?: string[];
+  egfr?: number;
+  medications?: string[];
 }
 
 export interface JsonSchemaProperty {

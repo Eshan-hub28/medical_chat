@@ -19,7 +19,7 @@ export const DEFAULT_PATIENT_CONTEXT: PatientContext = {
   age: "",
   sex: "",
   weight_kg: "",
-  pregnancy: false,
+  pregnancy: "",
   allergies: "",
   egfr: "",
   current_meds: "",

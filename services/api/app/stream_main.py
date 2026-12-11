@@ -16,9 +16,10 @@ from app.auth import (
     ApiJsonError,
     get_repository,
     get_verified_profile,
+    install_safe_validation_handler,
     require_verified_doctor,
 )
-from app.clinical_routes import build_default_orchestrator
+from app.clinical_routes import build_default_orchestrator, prepare_clinical_request
 from app.config import Settings, get_settings
 from app.history_routes import get_history_store
 from app.history_store import ChatHistoryStore, build_history_store, persist_completed_turn
@@ -61,6 +62,8 @@ def create_stream_app(
     def _handle_api_json_error(_request: Request, exc: ApiJsonError) -> JSONResponse:
         return JSONResponse(status_code=exc.status_code, content=exc.payload)
 
+    install_safe_validation_handler(application)
+
     application.state.auth_token_header = auth_token_header
     application.state.auth_repository = repository or build_repository(resolved_settings)
     application.state.chat_history_store = history_store or build_history_store(resolved_settings)
@@ -96,7 +99,8 @@ def create_stream_app(
         history_store_dep: Annotated[ChatHistoryStore, Depends(get_history_store)],
         chat_orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> StreamingResponse:
-        conv_id = payload.conv_id or str(uuid4())
+        effective_payload = prepare_clinical_request(payload, chat_orchestrator)
+        conv_id = effective_payload.conv_id or str(uuid4())
 
         def _event_stream() -> Iterator[str]:
             gated_tokens: list[str] = []
@@ -104,7 +108,7 @@ def create_stream_app(
             citations_meta: list[Any] = []
 
             for item in chat_orchestrator.stream_chat(
-                payload,
+                effective_payload,
                 wait_for_waking=True,
                 waking_max_wait_s=60.0,
                 waking_interval_s=5.0,
@@ -139,9 +143,9 @@ def create_stream_app(
                         history_store_dep,
                         sub=verified_profile.sub,
                         conv_id=conv_id,
-                        question_text=payload.query,
+                        question_text=effective_payload.query,
                         answer_text="".join(gated_tokens),
-                        specialty=payload.specialty or "General / Internal Medicine",
+                        specialty=effective_payload.specialty or "General / Internal Medicine",
                         citations=citations_meta,
                         cited_chunk_ids=cited_chunk_ids,
                         honesty_flag_codes=flag_types,

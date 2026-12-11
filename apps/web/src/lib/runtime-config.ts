@@ -4,6 +4,7 @@ export interface DocPediaRuntimeConfig {
   cognitoClientId: string;
   awsRegion: string;
   environment: string;
+  patientContextEnabled: boolean;
 }
 
 const DEFAULT_API_BASE_URL = "http://localhost:8000";
@@ -42,6 +43,7 @@ interface RawConfigJson {
   awsRegion?: unknown;
   region?: unknown;
   environment?: unknown;
+  patientContextEnabled?: unknown;
 }
 
 export async function loadRuntimeConfig(): Promise<DocPediaRuntimeConfig> {
@@ -100,11 +102,14 @@ export async function loadRuntimeConfig(): Promise<DocPediaRuntimeConfig> {
       ? jsonConfig.environment.trim()
       : "") || (localOrigin ? "local" : "chat-dev");
 
+  const patientContextEnabled = jsonConfig?.patientContextEnabled === true;
+
   return {
     apiUrl: resolvedApiUrl ? normalizeBaseUrl(resolvedApiUrl) : "",
     cognitoUserPoolId,
     cognitoClientId,
     awsRegion,
     environment,
+    patientContextEnabled,
   };
 }

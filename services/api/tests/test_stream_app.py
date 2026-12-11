@@ -240,7 +240,7 @@ def test_stream_app_reads_x_docpedia_id_token_ignores_auth_and_audits_cited_only
     events = _parse_sse(r_ok.text)
     full_text = "".join(data["text"] for name, data in events if name == "token")
     assert "Use metformin 500 mg [c1]." in full_text
-    assert "[Removed: dose statement without a cited source]" in full_text
+    assert "[Removed: numeric statement without a cited source]" in full_text
     assert "eGFR < 30" not in full_text
     done = [d for n, d in events if n == "done"][0]
     assert done["cited_chunk_ids"] == ["c1"]

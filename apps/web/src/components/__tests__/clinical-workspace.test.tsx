@@ -75,6 +75,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
               cognitoClientId: "client-123",
               awsRegion: "ap-south-1",
               environment: "chat-dev",
+              patientContextEnabled: true,
             }),
           });
         }
@@ -188,6 +189,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
               cognitoClientId: "client-123",
               awsRegion: "ap-south-1",
               environment: "chat-dev",
+              patientContextEnabled: true,
             }),
           });
         }
@@ -281,7 +283,9 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     fireEvent.change(screen.getByLabelText(/egfr/i), {
       target: { value: "42" },
     });
-    fireEvent.click(screen.getByLabelText(/pregnant/i));
+    fireEvent.change(screen.getByLabelText(/pregnancy status/i), {
+      target: { value: "pregnant" },
+    });
     fireEvent.click(screen.getByRole("button", { name: /^done$/i }));
 
     expect(screen.getByText(/patient context: 62y/i)).toBeInTheDocument();
@@ -301,9 +305,14 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     ).toBeInTheDocument();
     expect(screen.getByText(/^Unsupported Claim Flag$/)).toBeInTheDocument();
     expect(screen.getByText(/advisory only \(sr-6\)/i)).toBeInTheDocument();
-    expect(String(capturedChatBodies[0]?.query)).toContain(
-      "[Patient context: Age 62y; Pregnant; eGFR 42 mL/min/1.73m2]"
+    expect(capturedChatBodies[0]?.query).toBe(
+      "Chest pain with diaphoresis initial aspirin dose"
     );
+    expect(capturedChatBodies[0]?.patient_context).toEqual({
+      age_years: 62,
+      pregnancy: "pregnant",
+      egfr: 42,
+    });
 
     // Click citation pill to highlight passage in Right Panel Evidence Drawer
     const citeButton = screen.getByRole("button", {
@@ -344,6 +353,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
               cognitoClientId: "client-123",
               awsRegion: "ap-south-1",
               environment: "chat-dev",
+              patientContextEnabled: true,
             }),
           });
         }
@@ -496,6 +506,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
               cognitoClientId: "client-123",
               awsRegion: "ap-south-1",
               environment: "chat-dev",
+              patientContextEnabled: true,
             }),
           });
         }
@@ -593,7 +604,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     );
   });
 
-  it("serializes valid Content-Type, PatientContext prefix, and sanitized non-empty bounded session_history through authorizedFetch", async () => {
+  it("serializes valid Content-Type, structured patient_context (no query prefix), and bounded session_history", async () => {
     let capturedHeaders: Headers | null = null;
     let capturedBody: Record<string, unknown> | null = null;
 
@@ -619,6 +630,11 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
       })
     );
 
+    const tooManyAllergies = Array.from({ length: 25 }, (_, idx) =>
+      `Allergy-${idx}-${"x".repeat(70)}`
+    ).join(", ");
+    const multiDelimMeds = "Metformin 500mg; Lisinopril 10mg\nAtorvastatin 20mg ,  ";
+
     await streamClinicalChat({
       apiUrl: "http://127.0.0.1:8000",
       auth: {
@@ -633,14 +649,15 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
         { role: "assistant", content: "   " },
         { role: "assistant", content: "B".repeat(5200) },
       ],
+      patientContextEnabled: true,
       patientContext: {
         age: "58",
         sex: "female",
         weight_kg: "64",
-        pregnancy: true,
-        allergies: "Penicillin",
+        pregnancy: "pregnant",
+        allergies: tooManyAllergies,
         egfr: "38",
-        current_meds: "Metformin 500mg",
+        current_meds: multiDelimMeds,
       },
       callbacks: {},
     });
@@ -657,13 +674,33 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
       query: string;
       specialty: string;
       session_history: Array<{ role: string; content: string }>;
+      patient_context?: {
+        age_years?: number;
+        sex?: string;
+        weight_kg?: number;
+        pregnancy?: string;
+        allergies?: string[];
+        egfr?: number;
+        medications?: string[];
+      };
       stream: boolean;
     };
-    expect(parsed.query).toBe(
-      "[Patient context: Age 58y; Sex female; Weight 64 kg; Pregnant; eGFR 38 mL/min/1.73m2; Allergies: Penicillin; Current meds: Metformin 500mg] Follow-up dosing question"
-    );
+    expect(parsed.query).toBe("Follow-up dosing question");
     expect(parsed.specialty).toBe("Diabetology & Cardiology");
     expect(parsed.stream).toBe(true);
+    expect(parsed.patient_context).toBeDefined();
+    expect(parsed.patient_context?.age_years).toBe(58);
+    expect(parsed.patient_context?.sex).toBe("female");
+    expect(parsed.patient_context?.weight_kg).toBe(64);
+    expect(parsed.patient_context?.pregnancy).toBe("pregnant");
+    expect(parsed.patient_context?.egfr).toBe(38);
+    expect(parsed.patient_context?.allergies).toHaveLength(20);
+    expect(parsed.patient_context?.allergies?.[0].length).toBe(60);
+    expect(parsed.patient_context?.medications).toEqual([
+      "Metformin 500mg",
+      "Lisinopril 10mg",
+      "Atorvastatin 20mg",
+    ]);
     expect(parsed.session_history).toHaveLength(2);
     expect(parsed.session_history[0]).toEqual({
       role: "user",
@@ -687,6 +724,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
               cognitoClientId: "client-123",
               awsRegion: "ap-south-1",
               environment: "chat-dev",
+              patientContextEnabled: true,
             }),
           });
         }
@@ -765,7 +803,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
           age: "",
           sex: "",
           weight_kg: "",
-          pregnancy: false,
+          pregnancy: "",
           allergies: "",
           egfr: "",
           current_meds: "",
@@ -788,8 +826,10 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
 
     cognitoAuth.saveStoredSession(TEST_SESSION);
     let capturedUrl = "";
-    let capturedHeaders: Headers | null = null;
-    let capturedBodyBytes: Uint8Array | null = null;
+    const capturedStream = {
+      headers: null as Headers | null,
+      bodyBytes: null as Uint8Array | null,
+    };
 
     vi.stubGlobal(
       "fetch",
@@ -803,6 +843,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
               cognitoClientId: "client-123",
               awsRegion: "ap-south-1",
               environment: "chat-dev",
+              patientContextEnabled: true,
             }),
           });
         }
@@ -828,8 +869,8 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
         }
         if (url === "/api/chat/stream") {
           capturedUrl = url;
-          capturedHeaders = new Headers(init?.headers);
-          capturedBodyBytes = init?.body as Uint8Array;
+          capturedStream.headers = new Headers(init?.headers);
+          capturedStream.bodyBytes = init?.body as Uint8Array;
           const encoder = new TextEncoder();
           const sse = [
             `event: status\ndata: ${JSON.stringify({ state: "waking", elapsed_s: 5 })}\n\n`,
@@ -884,15 +925,15 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
       });
 
       expect(capturedUrl).toBe("/api/chat/stream");
-      expect(capturedHeaders?.get("Authorization")).toBeNull();
-      expect(capturedHeaders?.get("X-DocPedia-Id-Token")).toBe(TEST_SESSION.idToken);
-      expect(capturedHeaders?.get("Accept")).toBe("text/event-stream");
-      expect(capturedHeaders?.get("Content-Type")).toBe("application/json");
-      const shaHeader = capturedHeaders?.get("x-amz-content-sha256");
+      expect(capturedStream.headers?.get("Authorization")).toBeNull();
+      expect(capturedStream.headers?.get("X-DocPedia-Id-Token")).toBe(TEST_SESSION.idToken);
+      expect(capturedStream.headers?.get("Accept")).toBe("text/event-stream");
+      expect(capturedStream.headers?.get("Content-Type")).toBe("application/json");
+      const shaHeader = capturedStream.headers?.get("x-amz-content-sha256");
       expect(shaHeader).toMatch(/^[0-9a-f]{64}$/);
 
-      expect(ArrayBuffer.isView(capturedBodyBytes)).toBe(true);
-      const view = capturedBodyBytes!;
+      expect(ArrayBuffer.isView(capturedStream.bodyBytes)).toBe(true);
+      const view = capturedStream.bodyBytes!;
       const copy = new Uint8Array(view.byteLength);
       copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
       const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
@@ -956,7 +997,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
           age: "",
           sex: "",
           weight_kg: "",
-          pregnancy: false,
+          pregnancy: "",
           allergies: "",
           egfr: "",
           current_meds: "",
@@ -998,7 +1039,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
             age: "",
             sex: "",
             weight_kg: "",
-            pregnancy: false,
+            pregnancy: "",
             allergies: "",
             egfr: "",
             current_meds: "",
@@ -1084,7 +1125,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
           age: "",
           sex: "",
           weight_kg: "",
-          pregnancy: false,
+          pregnancy: "",
           allergies: "",
           egfr: "",
           current_meds: "",
@@ -1490,5 +1531,194 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     });
     expect(screen.getByText(/recent chest pain consult/i)).toBeInTheDocument();
     expect(screen.getByText(/older diabetes consult/i)).toBeInTheDocument();
+  });
+
+  it("hides PatientContextBar and omits patient_context when patientContextEnabled is false or missing, and shows 'Uncited numbers removed' badge", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const capturedOff = { body: null as Record<string, unknown> | null };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              // patientContextEnabled omitted -> defaults to false
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-flag-off",
+              email: "dr.off@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-flag-off",
+                email: "dr.off@hospital.in",
+                full_name: "Dr. Off",
+                nmc_registration_no: "KMC/2021/1099",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          capturedOff.body = JSON.parse(String(init.body)) as Record<string, unknown>;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer: "[Removed: numeric statement without a cited source]",
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [],
+              honesty_flags: [
+                {
+                  flag_type: "uncited_dose_removed",
+                  sentence_index: 0,
+                  sentence: "",
+                  reason: "Numeric statement removed.",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+              ],
+              intent: "drug_info",
+              index_version: "pgvector-v1",
+              latency_ms: 15,
+              fallback_used: false,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    // Pre-populate store patient context to confirm it is STILL never sent when flag is false
+    useClinicalStore.getState().updatePatientContext({
+      age: "70",
+      pregnancy: "pregnant",
+      allergies: "Penicillin",
+    });
+
+    render(<AuthWorkspace />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    expect(screen.queryByRole("button", { name: /patient context/i })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Metformin eGFR cutoff" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/^Uncited numbers removed$/)).toBeInTheDocument();
+    });
+
+    expect(capturedOff.body).not.toBeNull();
+    expect(capturedOff.body?.query).toBe("Metformin eGFR cutoff");
+    expect("patient_context" in (capturedOff.body ?? {})).toBe(false);
+  });
+
+  it("shows exact F6 error message on patient_context_in_query 422 and never retries or falls back", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    let chatPostCount = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-f6-web",
+              email: "dr.f6@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-f6-web",
+                email: "dr.f6@hospital.in",
+                full_name: "Dr. F6",
+                nmc_registration_no: "KMC/2021/1088",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          chatPostCount += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "patient_context_in_query" }), {
+              status: 422,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "[Patient-context: 60y] dose?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getAllByText(
+          /patient details can't be sent to docpedia yet\. remove the patient-context text and ask again\./i
+        ).length
+      ).toBeGreaterThanOrEqual(1);
+    });
+    expect(chatPostCount).toBe(1);
   });
 });

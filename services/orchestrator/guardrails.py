@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from .models import InputGuardrailResult, RedFlagAlert
 
@@ -194,6 +195,34 @@ def check_input_guardrail(query: str) -> InputGuardrailResult:
             )
 
     return InputGuardrailResult(allowed=True)
+
+
+_EXTRA_FILLER_CHARS: frozenset[str] = frozenset(
+    {"\u115f", "\u1160", "\u3164", "\uffa0", "\u2800"}
+)
+
+
+def _strip_cf_and_post_ascii_mn(text: str) -> str:
+    out: list[str] = []
+    prev_is_ascii_alpha = False
+    for ch in text:
+        if ch in _EXTRA_FILLER_CHARS:
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cf", "Me"):
+            continue
+        if cat == "Mn" and prev_is_ascii_alpha:
+            continue
+        out.append(ch)
+        prev_is_ascii_alpha = ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+    return "".join(out)
+
+
+def normalize_safety_text(text: str) -> str:
+    """Strip Cf/Me/fillers/post-ASCII Mn, apply NFKC, and strip again (D-042 G3/H5)."""
+    pre_cleaned = _strip_cf_and_post_ascii_mn(text or "")
+    nfkc = unicodedata.normalize("NFKC", pre_cleaned)
+    return _strip_cf_and_post_ascii_mn(nfkc)
 
 
 def sanitize_untrusted_text(text: str) -> str:

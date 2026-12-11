@@ -8,22 +8,33 @@ import pytest
 from orchestrator.guardrails import (
     FIXED_RED_FLAG_BANNERS,
     FIXED_REFUSAL_MESSAGES,
+    OUT_OF_SCOPE_REFUSAL_MESSAGE,
+    PATIENT_SELF_DIAGNOSIS_REFUSAL_MESSAGE,
     check_input_guardrail,
     check_red_flags,
 )
 from orchestrator.honesty_flags import (
     REMOVED_UNCITED_DOSE_TEXT,
+    REMOVED_UNCITED_TABLE_ROW_TEXT,
     SentenceStreamGate,
     check_honesty_flags,
     extract_cited_chunk_ids,
     gate_answer_text,
+    split_sentences,
 )
 from orchestrator.models import (
     ADVISORY_DISCLAIMER,
     CitationMetadata,
     OrchestratorRequest,
+    PatientContext,
+    diagnosis_cds_enabled,
 )
-from orchestrator.pipeline import _GROUNDED_SYSTEM_PROMPT, ClinicalOrchestrator
+from orchestrator.pipeline import (
+    _GROUNDED_SYSTEM_PROMPT,
+    ClinicalOrchestrator,
+    _format_fallback_passage,
+    _truthy_env,
+)
 from orchestrator.retrieval import KnowledgeBaseWaking
 from orchestrator.retriever import HybridRetriever, diversify_and_order_citations
 
@@ -818,3 +829,589 @@ def test_g1_fixed_code_written_system_texts_are_exact_match_exempt(fixed_text: s
     gated, flags = gate_answer_text(fixed_text, chunks)
     assert gated == fixed_text
     assert flags == []
+
+
+def _stream_char_by_char(text: str, chunks: list[CitationMetadata]) -> tuple[str, list[Any]]:
+    gate = SentenceStreamGate(chunks)
+    parts = [gate.feed(ch) for ch in text]
+    parts.append(gate.flush())
+    return "".join(parts), gate.flags
+
+
+@pytest.mark.parametrize(
+    ("sentence", "expected"),
+    [
+        ("Take 1 tablet twice daily.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Give 500mg at night.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Start at 0.5 mg/kg.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Use ½ tablet.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Increase by 2 each week.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Forty units at bedtime.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Repeat every 4–6 hours.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Give paracetamol q6h.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Reduce the dose if eGFR is below 30.", REMOVED_UNCITED_DOSE_TEXT),
+        ("QTc over 500 ms is a concern.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Target systolic pressure below one hundred forty.", REMOVED_UNCITED_DOSE_TEXT),
+        ("## 1. Give 500 mg", REMOVED_UNCITED_DOSE_TEXT),
+        ("**Metformin 500 mg**", REMOVED_UNCITED_DOSE_TEXT),
+        ("| Metformin | 500 mg |", REMOVED_UNCITED_TABLE_ROW_TEXT),
+        ("Once daily dosing is preferred.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Take a quarter tablet.", REMOVED_UNCITED_DOSE_TEXT),
+        ("The guideline was updated in 2023.", REMOVED_UNCITED_DOSE_TEXT),
+        ("5-HT3 antagonists help.", REMOVED_UNCITED_DOSE_TEXT),
+        ("Give for 3 days.", REMOVED_UNCITED_DOSE_TEXT),
+    ],
+)
+def test_d041_fail_closed_gate_removes_uncited_numbers_and_matches_char_stream(
+    sentence: str, expected: str
+) -> None:
+    chunks = [_chunk("openfda-metformin--c0001", source_org="openFDA", region="USA")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_sync == expected
+    assert gated_stream == gated_sync
+    assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in flags_stream] == ["uncited_dose_removed"]
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Type 2 diabetes is common.",
+        "SGLT2 inhibitors reduce heart failure admissions.",
+        "Check HbA1c regularly.",
+        "GLP-1 receptor agonists may cause nausea.",
+        "COVID-19 vaccination is recommended.",
+        "## 1. Renal considerations",
+        "1. Review renal function.",
+        "Metformin is first-line therapy.",
+        "| Drug | Notes |",
+        "|---|---|",
+    ],
+)
+def test_d041_fail_closed_gate_keeps_allowlisted_and_non_numeric_sentences(
+    sentence: str,
+) -> None:
+    chunks = [_chunk("openfda-metformin--c0001", source_org="openFDA", region="USA")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_sync == sentence
+    assert gated_stream == sentence
+    assert flags_sync == []
+    assert flags_stream == []
+
+
+def test_d041_cited_sentence_exempt_system_texts_and_fallback_parity() -> None:
+    cid = "openfda-metformin--c0001"
+    chunks = [_chunk(cid, source_org="openFDA", region="USA", text="Start 500 mg once daily.")]
+    cited = f"Start metformin 500 mg once daily [{cid}]."
+
+    gated_sync, flags_sync = gate_answer_text(cited, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(cited, chunks)
+    assert gated_sync == cited
+    assert gated_stream == cited
+    assert flags_sync == [] and flags_stream == []
+
+    for sys_text in (
+        *FIXED_RED_FLAG_BANNERS,
+        PATIENT_SELF_DIAGNOSIS_REFUSAL_MESSAGE,
+        OUT_OF_SCOPE_REFUSAL_MESSAGE,
+        *FIXED_REFUSAL_MESSAGES,
+    ):
+        s_sync, f_sync = gate_answer_text(sys_text, chunks)
+        s_stream, f_stream = _stream_char_by_char(sys_text, chunks)
+        assert s_sync == sys_text and s_stream == sys_text
+        assert f_sync == [] and f_stream == []
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=object(),
+        enable_diagnosis_cds=False,
+    )
+    res = orch.run(OrchestratorRequest(query="Metformin dose", stream=False))
+    assert res.fallback_used is True
+    assert REMOVED_UNCITED_DOSE_TEXT not in res.answer
+    fb_stream, fb_flags = _stream_char_by_char(res.answer, chunks)
+    assert fb_stream == res.answer
+    assert fb_flags == []
+
+
+def test_gap32_fallback_answer_never_splits_numbers_and_cites_every_sentence() -> None:
+    import re
+
+    pad = ("alpha " * 42).strip()  # 251 chars; 1 space + "500 mg" sits across index 252..258
+    source_sentence = (
+        f"{pad} 500 mg once daily is recommended for hepatic safety in adults with normal kidneys."
+    )
+    assert source_sentence[252:258] == "500 mg"
+
+    multi_sentence = (
+        "Avoid below eGFR 30 mL/min. Monitor potassium closely. Check baseline renal function."
+    )
+    chunks = [
+        _chunk("c-boundary", source_org="openFDA", text=source_sentence),
+        _chunk("c-multi", source_org="ICMR", text=multi_sentence),
+    ]
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-fb")),
+        bedrock_client=object(),
+        enable_diagnosis_cds=False,
+    )
+    res = orch.run(OrchestratorRequest(query="Metformin hepatic safety", stream=False))
+    assert res.fallback_used is True
+    assert REMOVED_UNCITED_DOSE_TEXT not in res.answer
+
+    # Every numeric token in fallback excerpt lines must appear as a whole token in source text
+    source_all = f"{source_sentence} {multi_sentence} 2024"
+    source_digit_tokens = set(re.findall(r"\b\d+(?:\.\d+)?\b", source_all))
+    bullet_lines = [line for line in res.answer.splitlines() if line.startswith("- ")]
+    assert len(bullet_lines) == 2
+    for bullet in bullet_lines:
+        body = bullet.split(": ", 1)[1]
+        clean_body = body.replace("[c-boundary]", "").replace("[c-multi]", "")
+        for num_tok in re.findall(r"\b\d+(?:\.\d+)?\b", clean_body):
+            assert num_tok in source_digit_tokens, f"Truncated number token {num_tok} in: {bullet}"
+
+    # Also verify exact-boundary split where "500" straddles index 257 ("50" before, "0" after)
+    pad255 = ("word " * 51).strip()  # 254 chars; "500 mg" sits at 255..261 (straddling 257!)
+    straddle_sentence = (
+        f"{pad255} 500 mg daily is contraindicated when hepatic insufficiency develops."
+    )
+    assert straddle_sentence[255:261] == "500 mg"
+    orch_straddle = ClinicalOrchestrator(
+        retriever=HybridRetriever(
+            candidate_fetcher=lambda _q, _k: (
+                [_chunk("c-straddle", source_org="openFDA", text=straddle_sentence)],
+                "idx-fb",
+            )
+        ),
+        bedrock_client=object(),
+        enable_diagnosis_cds=False,
+    )
+    res_straddle = orch_straddle.run(OrchestratorRequest(query="Hepatic dosing", stream=False))
+    assert "50..." not in res_straddle.answer
+    for num_tok in re.findall(r"\b\d+(?:\.\d+)?\b", res_straddle.answer):
+        assert num_tok in {"2024"}
+
+    # No sentence in fallback output lacks a citation (and check_honesty_flags stays clean)
+    for sent in split_sentences(res.answer):
+        if sent in ADVISORY_DISCLAIMER:
+            continue
+        assert ("[c-boundary]" in sent) or ("[c-multi]" in sent), (
+            f"Uncited fallback sentence: {sent}"
+        )
+    assert res.honesty_flags == []
+
+
+def test_d041_patient_context_prompt_isolation_when_enabled() -> None:
+    seen_classify_queries: list[str] = []
+    seen_retriever_queries: list[str] = []
+    seen_answer_prompts: list[str] = []
+
+    class _CaptureBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                seen_classify_queries.append(kwargs["messages"][0]["content"][0]["text"])
+                return {
+                    "output": {
+                        "message": {
+                            "content": [
+                                {
+                                    "text": (
+                                        '{"intent":"drug_info","specialty":"diabetology",'
+                                        '"entities":["metformin"]}'
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                }
+            seen_answer_prompts.append(kwargs["messages"][-1]["content"][0]["text"])
+            return {
+                "output": {
+                    "message": {
+                        "content": [{"text": "Avoid metformin below eGFR 30 mL/min [c1]."}]
+                    }
+                }
+            }
+
+    def _fetch(q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+        seen_retriever_queries.append(q)
+        return [_chunk("c1", source_org="openFDA", text="Contraindicated below eGFR 30.")], "v1"
+
+    ctx = PatientContext(
+        age_years=67,
+        sex="female",
+        weight_kg=62.5,
+        pregnancy="not_pregnant",
+        allergies=["Penicillin-SECRET"],
+        egfr=28.0,
+        medications=["Metformin-SECRET"],
+    )
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_fetch),
+        bedrock_client=_CaptureBedrock(),
+        enable_diagnosis_cds=True,
+    )
+    res = orch.run(
+        OrchestratorRequest(
+            query="Can metformin be continued?",
+            patient_context=ctx,
+            stream=False,
+        )
+    )
+
+    assert len(seen_classify_queries) == 1
+    assert "Penicillin-SECRET" not in seen_classify_queries[0]
+    assert "Metformin-SECRET" not in seen_classify_queries[0]
+    assert seen_retriever_queries == ["Can metformin be continued?"]
+    assert len(seen_answer_prompts) == 1
+    assert (
+        "Patient details entered by the doctor (not verified):"
+        in seen_answer_prompts[0]
+    )
+    assert "Penicillin-SECRET" in seen_answer_prompts[0]
+    assert "Metformin-SECRET" in seen_answer_prompts[0]
+    assert "Penicillin-SECRET" not in res.model_dump_json()
+    assert "Metformin-SECRET" not in res.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "QTc500 is high.",
+        "Halve the dose.",
+        "Give a third of the dose.",
+        "Use a dozen tablets.",
+        "Give Paracetamol500 now.",
+        "Give metformin1000 BD.",
+        "Give mg500.",
+        "Give tab2 daily.",
+        "Hb7 needs transfusion.",
+        "Na120 is severe.",
+        "MAP65 is the target.",
+        "Temp39 needs workup.",
+        "Plt20 needs platelets.",
+        "Keep K6 or less.",
+        "Keep SpO2-94 or more.",
+        "Use CHA2DS2-VASc4.",
+        "Use MDI2 puffs.",
+        "Give drug C10.",
+        "Take [3x] daily.",
+        "Give [twice] daily.",
+        "Give ³ cells.",
+        "Give ① tablet.",
+        "Give Ⅲ units.",
+        "Use a tenfold dilution.",
+        "Give D3 drops.",
+        "Start 500 mg [src-c1, zzz].",
+    ],
+)
+def test_f5_explicit_allowlist_unicode_citations_and_words_removed(sentence: str) -> None:
+    chunks = [_chunk("src-c1", source_org="openFDA", region="USA")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+    assert gated_stream == gated_sync
+    assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in flags_stream] == ["uncited_dose_removed"]
+    if "[src-c1, zzz]" in sentence:
+        assert extract_cited_chunk_ids(sentence, chunks) == []
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "SGLT2 inhibitors reduce admissions.",
+        "SGLT2s and SGLT2i reduce hospitalizations.",
+        "DPP-4, DPP4, and DPP-4i options exist.",
+        "CYP3A4 inhibitors raise levels.",
+        "CYP2D6, CYP2C9, CYP2C19, and CYP1A2 metabolize drugs.",
+        "Vitamin B12 deficiency is common.",
+        "Vitamin D3 is fat soluble.",
+        "SpO2 monitoring is advised.",
+        "PaO2, PaCO2, FiO2, and FEV1 inform staging.",
+        "P2Y12 inhibitors are used after stenting.",
+        "CHA2DS2-VASc guides anticoagulation.",
+        "GLP-1 RAs cause nausea.",
+        "GLP-1RA agents lower weight.",
+        "T1DM and T2DM require distinct monitoring.",
+        "IL-6, CD4, HER2, BRCA1, and BRCA2 are biomarkers.",
+        "SARS-CoV-2 and COVID-19 cause respiratory illness.",
+        "First-line therapy is metformin.",
+        "Second-line options vary.",
+    ],
+)
+def test_f5_explicit_allowlist_and_first_second_kept(sentence: str) -> None:
+    chunks = [_chunk("src-c1", source_org="ICMR", region="India")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_sync == sentence
+    assert gated_stream == sentence
+    assert flags_sync == []
+    assert flags_stream == []
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("false", False),
+        ("False", False),
+        ("0", False),
+        ("no", False),
+        ("yes", False),
+        ("on", False),
+        ("1", False),
+        ("y", False),
+        ("t", False),
+        ("TRUE", False),
+        ("True", False),
+        ("ture", False),
+        ("true", True),
+        (" true ", True),
+    ],
+)
+def test_f7_diagnosis_cds_enabled_strict_parser(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str | None, expected: bool
+) -> None:
+    assert diagnosis_cds_enabled(raw_value) is expected
+    if raw_value is None:
+        monkeypatch.delenv("ENABLE_DIAGNOSIS_CDS", raising=False)
+    else:
+        monkeypatch.setenv("ENABLE_DIAGNOSIS_CDS", raw_value)
+    assert _truthy_env("ENABLE_DIAGNOSIS_CDS", default=False) is expected
+
+
+def test_f9_fallback_cut_drops_multiple_trailing_digit_tokens() -> None:
+    prefix = "alpha " * 40 + "limits of "  # 250 chars
+    text = f"{prefix}1 000 mg maximum daily dose must not be exceeded in cirrhosis."
+    assert len(prefix) == 250
+    assert text[250:258] == "1 000 mg"
+    formatted = _format_fallback_passage(text, "c1")
+    assert formatted == "(see source) [c1]"
+    assert " 1" not in formatted.replace("[c1]", "")
+    assert "000" not in formatted
+
+
+@pytest.mark.parametrize(
+    ("sentence", "should_remove", "expected_cited"),
+    [
+        ("Give 5 mg [src-c1] then 10 mg.", True, []),
+        ("Give drug A [src-c1] at 10 mg.", True, []),
+        ("Give 5 mg [src-c1][zzz] then 10 mg.", True, []),
+        ("Start metformin 500 mg once daily [src-c1].", False, ["src-c1"]),
+        ("Use 5 mg [src-c1] or 10 mg [src-c2].", False, ["src-c1", "src-c2"]),
+    ],
+)
+def test_g1_citation_covers_preceding_text_only(
+    sentence: str, should_remove: bool, expected_cited: list[str]
+) -> None:
+    chunks = [
+        _chunk("src-c1", source_org="openFDA", region="USA"),
+        _chunk("src-c2", source_org="ICMR", region="India"),
+    ]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_stream == gated_sync
+    assert [f.flag_type for f in flags_stream] == [f.flag_type for f in flags_sync]
+    if should_remove:
+        assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+        assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
+        assert extract_cited_chunk_ids(gated_sync, chunks) == []
+    else:
+        assert gated_sync == sentence
+        assert flags_sync == []
+        assert extract_cited_chunk_ids(gated_sync, chunks) == expected_cited
+
+
+@pytest.mark.parametrize(
+    ("sentence", "should_remove"),
+    [
+        ("Give a million units.", True),
+        ("Give two lakh units.", True),
+        ("Both drugs work with food.", False),
+        ("Monthly monitoring helps.", False),
+    ],
+)
+def test_g2_indian_and_large_scale_number_words_and_non_triggers(
+    sentence: str, should_remove: bool
+) -> None:
+    chunks = [_chunk("src-c1", source_org="ICMR", region="India")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_stream == gated_sync
+    assert [f.flag_type for f in flags_stream] == [f.flag_type for f in flags_sync]
+    if should_remove:
+        assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+    else:
+        assert gated_sync == sentence
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Give fi\u200bve mg daily.",
+        "Give fi\u0301ve mg daily.",
+        "Give CYP2000mg.",
+    ],
+)
+def test_g3_g4_unicode_normalization_and_cyp_allowlist_removed(sentence: str) -> None:
+    chunks = [_chunk("src-c1", source_org="openFDA", region="USA")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+    assert gated_stream == REMOVED_UNCITED_DOSE_TEXT
+    assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in flags_stream] == ["uncited_dose_removed"]
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "give five hundred mg daily",
+        "start 0.5 to 1 mg/kg",
+        "usual dose 500 mg up to 2000 mg",
+    ],
+)
+def test_g5_fallback_mid_sentence_cut_with_numbers_drops_whole_sentence(phrase: str) -> None:
+    # Place the phrase right across index 260 so a blind cut lands inside it.
+    prefix = ("clinical background word " * 10)[:248]
+    text = f"{prefix} {phrase} with close monitoring of renal function."
+    assert len(text) > 260
+    formatted = _format_fallback_passage(text, "c1")
+    assert formatted == "(see source) [c1]"
+    formatted_body = formatted.replace("[c1]", "")
+    for fragment in phrase.split():
+        if fragment.lower() not in {"to", "up"}:
+            assert fragment not in formatted_body
+
+
+@pytest.mark.parametrize(
+    ("lead_sentence", "expected_cap"),
+    [
+        ("Give 15 mg/kg (max. 1 g) every 6 hours around the clock.", "max. 1 g"),
+        ("Adults: 1 g q6h; max. 4 g/day in healthy adults with normal liver.", "max. 4 g/day"),
+        ("Give 500 mg vs. 1 g depending on weight in acute presentations.", "vs. 1 g"),
+        ("Start 0.5 mg/kg/day, approx. 40 mg in adults on maintenance.", "approx. 40 mg"),
+        ("Give 2 mg/kg, i.e. 140 mg for a 70 kg adult once daily.", "i.e. 140 mg"),
+    ],
+)
+def test_h1_fallback_split_preserves_abbreviations_with_cap_or_drops_sentence(
+    lead_sentence: str, expected_cap: str
+) -> None:
+    trailing = (" Additional monitoring guidance for hepatic and renal follow-up." * 5).strip()
+    passage_with_tail = f"{lead_sentence} {trailing}"
+    assert len(passage_with_tail) > 260
+    formatted_short_lead = _format_fallback_passage(passage_with_tail, "src-c1")
+    assert not any(
+        formatted_short_lead.endswith(bad_suffix)
+        for bad_suffix in ("max. [", "vs. [", "approx. [", "i.e. [")
+    )
+    assert (
+        f"{lead_sentence} [src-c1]" in formatted_short_lead
+        or formatted_short_lead == "(see source) [src-c1]"
+    )
+    assert expected_cap in formatted_short_lead
+
+    # Also test when the single sentence itself is >260 chars: becomes "(see source) [src-c1]"
+    long_single = f"{lead_sentence[:-1]} " + ("with careful clinical review of renal status " * 6)
+    long_single = f"{long_single.strip()}."
+    assert len(long_single) > 260
+    formatted_long_single = _format_fallback_passage(long_single, "src-c1")
+    for bad_suffix in ("max. [", "vs. [", "approx. [", "i.e. ["):
+        assert not formatted_long_single.endswith(bad_suffix)
+    assert formatted_long_single == "(see source) [src-c1]"
+
+
+@pytest.mark.parametrize(
+    ("sentence", "should_remove"),
+    [
+        ("Give 5 mg [\uff53rc-c1].", True),
+        ("Give 5 mg [src\u200b-c1].", True),
+        ("Give 5 mg [src-c1] then 10 mg [src-c1\u200b].", True),
+        ("Metformin helps [\uff53rc-alpha].", False),
+        ("Metformin helps [src\u200b-alpha].", False),
+    ],
+)
+def test_h3_citations_matched_on_raw_text_only_and_agree_with_extract_cited_ids(
+    sentence: str, should_remove: bool
+) -> None:
+    chunks = [
+        _chunk("src-c1", source_org="openFDA", region="USA"),
+        _chunk("src-alpha", source_org="openFDA", region="USA"),
+    ]
+    assert extract_cited_chunk_ids(sentence, chunks) == (
+        ["src-c1"] if "[src-c1]" in sentence else []
+    )
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_stream == gated_sync
+    assert [f.flag_type for f in flags_stream] == [f.flag_type for f in flags_sync]
+    if should_remove:
+        assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+        assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
+        assert extract_cited_chunk_ids(gated_sync, chunks) == []
+    else:
+        assert gated_sync == sentence
+        assert extract_cited_chunk_ids(gated_sync, chunks) == []
+
+
+@pytest.mark.parametrize(
+    ("sentence", "should_remove"),
+    [
+        ("Give a trillion.", True),
+        ("Give a fortieth.", True),
+        ("Give a treble dose.", True),
+        ("Give the dose in triplicate.", True),
+        ("Give a fiftieth share.", True),
+        ("Give sixtieth, seventieth, eightieth, or ninetieth.", True),
+        ("Use sextuple, septuple, or octuple strength.", True),
+        ("Many patients improve.", False),
+    ],
+)
+def test_h4_additional_number_words_removed_and_many_kept(
+    sentence: str, should_remove: bool
+) -> None:
+    chunks = [_chunk("src-c1", source_org="ICMR", region="India")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_stream == gated_sync
+    assert [f.flag_type for f in flags_stream] == [f.flag_type for f in flags_sync]
+    if should_remove:
+        assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+    else:
+        assert gated_sync == sentence
+        assert flags_sync == []
+
+
+@pytest.mark.parametrize(
+    "sentence",
+    [
+        "Give fi\u3164ve tablets.",
+        "fi\u2800ve",
+        "fi\u20ddve",
+        "fi\u115fve tablets",
+        "fi\u1160ve tablets",
+        "fi\uffa0ve tablets",
+    ],
+)
+def test_h5_me_and_filler_characters_stripped_before_number_check(sentence: str) -> None:
+    chunks = [_chunk("src-c1", source_org="openFDA", region="USA")]
+    gated_sync, flags_sync = gate_answer_text(sentence, chunks)
+    gated_stream, flags_stream = _stream_char_by_char(sentence, chunks)
+
+    assert gated_sync == REMOVED_UNCITED_DOSE_TEXT
+    assert gated_stream == REMOVED_UNCITED_DOSE_TEXT
+    assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in flags_stream] == ["uncited_dose_removed"]

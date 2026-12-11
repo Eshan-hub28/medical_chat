@@ -239,7 +239,7 @@ def test_history_stores_gated_only_no_passage_text_no_pii_50kb_cap_and_90d_ttl(
     detail = api_client.get(f"/history/{conv_id}").json()
     turn = detail["turns"][0]
     assert "999 mg" not in turn["answer_text"]
-    assert "[Removed: dose statement without a cited source]" in turn["answer_text"]
+    assert "[Removed: numeric statement without a cited source]" in turn["answer_text"]
     assert turn["cited_chunk_ids"] == ["c1"]
     assert "uncited_dose_removed" in turn["honesty_flag_codes"]
     assert "SECRET_CLASSIFIER_ENTITY" not in str(detail)
