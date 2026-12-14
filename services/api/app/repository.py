@@ -7,7 +7,7 @@ import logging
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
 from app.config import Settings
@@ -15,6 +15,9 @@ from app.models import (
     AdminDecision,
     AuthAuditEvent,
     ClinicalAuditEvent,
+    ClinicalAuditEventType,
+    ClinicalAuditReasonCode,
+    ClinicalAuditRouteCode,
     DoctorProfile,
     VerificationStatus,
 )
@@ -125,18 +128,13 @@ class DoctorAuthRepository(Protocol):
         self,
         *,
         sub: str,
-        event_type: Literal[
-            "CLINICAL_QUERY",
-            "CALCULATOR_EXECUTION",
-            "CLINICAL_REQUEST_REFUSED",
-            "CLINICAL_STREAM_ABORTED",
-        ],
+        event_type: ClinicalAuditEventType,
         index_version: str,
         cited_chunk_ids: Sequence[str],
         honesty_flags: Sequence[str],
         latency_ms: int,
-        reason_code: str | None = None,
-        route_code: str | None = None,
+        reason_code: ClinicalAuditReasonCode | None = None,
+        route_code: ClinicalAuditRouteCode | None = None,
     ) -> ClinicalAuditEvent: ...
 
     def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]: ...
@@ -484,18 +482,13 @@ class SqliteDoctorAuthRepository:
         self,
         *,
         sub: str,
-        event_type: Literal[
-            "CLINICAL_QUERY",
-            "CALCULATOR_EXECUTION",
-            "CLINICAL_REQUEST_REFUSED",
-            "CLINICAL_STREAM_ABORTED",
-        ],
+        event_type: ClinicalAuditEventType,
         index_version: str,
         cited_chunk_ids: Sequence[str],
         honesty_flags: Sequence[str],
         latency_ms: int,
-        reason_code: str | None = None,
-        route_code: str | None = None,
+        reason_code: ClinicalAuditReasonCode | None = None,
+        route_code: ClinicalAuditRouteCode | None = None,
     ) -> ClinicalAuditEvent:
         now_iso = _iso(_utc_now())
         event = ClinicalAuditEvent(
@@ -636,6 +629,13 @@ def _is_conditional_check_failed(exc: Exception) -> bool:
     )
 
 
+def dynamodb_boto_config() -> Any:
+    """Short bounded DynamoDB retry/timeout config shared across audit and history stores."""
+    from botocore.config import Config  # type: ignore[import-not-found, import-untyped]
+
+    return Config(retries={"max_attempts": 2}, connect_timeout=2, read_timeout=3)
+
+
 class DynamoDoctorAuthRepository:
     """AWS DynamoDB On-Demand repository for chat-dev / stag / prod."""
 
@@ -650,7 +650,11 @@ class DynamoDoctorAuthRepository:
         if ddb_resource is None:
             import boto3  # type: ignore[import-not-found, import-untyped]
 
-            ddb_resource = boto3.resource("dynamodb", region_name=region_name)
+            ddb_resource = boto3.resource(
+                "dynamodb",
+                region_name=region_name,
+                config=dynamodb_boto_config(),
+            )
         self._profiles_table = ddb_resource.Table(profiles_table_name)
         self._audit_table = ddb_resource.Table(audit_table_name)
 
@@ -890,18 +894,13 @@ class DynamoDoctorAuthRepository:
         self,
         *,
         sub: str,
-        event_type: Literal[
-            "CLINICAL_QUERY",
-            "CALCULATOR_EXECUTION",
-            "CLINICAL_REQUEST_REFUSED",
-            "CLINICAL_STREAM_ABORTED",
-        ],
+        event_type: ClinicalAuditEventType,
         index_version: str,
         cited_chunk_ids: Sequence[str],
         honesty_flags: Sequence[str],
         latency_ms: int,
-        reason_code: str | None = None,
-        route_code: str | None = None,
+        reason_code: ClinicalAuditReasonCode | None = None,
+        route_code: ClinicalAuditRouteCode | None = None,
     ) -> ClinicalAuditEvent:
         now_iso = _iso(_utc_now())
         event = ClinicalAuditEvent(

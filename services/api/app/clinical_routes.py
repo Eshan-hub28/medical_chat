@@ -11,11 +11,13 @@ from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 
 from app.auth import (
     ApiJsonError,
+    StreamAuditState,
+    build_audited_sse_response,
     get_repository,
     get_verified_profile,
     require_verified_doctor,
@@ -30,7 +32,11 @@ from app.history_store import (
     has_patient_context_marker,
     persist_completed_turn,
 )
-from app.models import DoctorProfile
+from app.models import (
+    ClinicalAuditReasonCode,
+    ClinicalAuditRouteCode,
+    DoctorProfile,
+)
 from app.repository import DoctorAuthRepository
 
 # Ensure sibling workspace packages (services/tools, services/orchestrator) resolve even
@@ -115,11 +121,14 @@ def prepare_clinical_request(
     *,
     repo: DoctorAuthRepository | None = None,
     sub: str | None = None,
-    route_code: str = "clinical_chat",
+    route_code: ClinicalAuditRouteCode = "clinical_chat",
 ) -> OrchestratorRequest:
     """Enforce D-041/D-044 entry rules before classification, retrieval, or persistence."""
 
-    def _refuse(reason_code: str, error_payload: dict[str, Any]) -> ApiJsonError:
+    def _refuse(
+        reason_code: ClinicalAuditReasonCode,
+        error_payload: dict[str, Any],
+    ) -> ApiJsonError:
         if repo is not None and sub:
             safe_record_clinical_audit(
                 repo,
@@ -147,9 +156,10 @@ def prepare_clinical_request(
     for turn in payload.session_history:
         if turn.role == "user":
             cleaned_turn = clean_and_check_patient_context(turn.content)
-            if cleaned_turn is None or not cleaned_turn:
-                reason = "patient_context" if cleaned_turn is None else "validation"
-                raise _refuse(reason, {"error": "patient_context_in_query"})
+            if cleaned_turn is None:
+                raise _refuse("patient_context", {"error": "patient_context_in_query"})
+            if not cleaned_turn:
+                raise _refuse("validation", {"error": "invalid_history"})
             cleaned_history.append(turn.model_copy(update={"content": cleaned_turn}))
         elif has_patient_context_marker(turn.content):
             continue
@@ -334,9 +344,11 @@ def create_clinical_router() -> APIRouter:
                 disclaimer=response.disclaimer,
             )
 
-        stream_iter = iter(orchestrator.stream_chat(effective_payload))
+        started_ms = time.perf_counter()
+        stream_iter: Iterator[dict[str, Any]] | None = None
         buffered_events: list[dict[str, Any]] = []
         try:
+            stream_iter = iter(orchestrator.stream_chat(effective_payload))
             for item in stream_iter:
                 buffered_events.append(item)
                 if item.get("event") in {"token", "citations", "honesty_flags", "done"}:
@@ -350,17 +362,30 @@ def create_clinical_router() -> APIRouter:
                 route_code="clinical_chat",
             )
             return _kb_waking_response(exc)
+        except Exception:
+            if stream_iter is not None:
+                close_fn = getattr(stream_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            safe_record_clinical_audit(
+                repo,
+                sub=verified_profile.sub,
+                event_type="CLINICAL_STREAM_ABORTED",
+                latency_ms=int((time.perf_counter() - started_ms) * 1000),
+                reason_code="model_error",
+                route_code="clinical_chat",
+            )
+            raise
+
+        state = StreamAuditState()
 
         def _event_stream() -> Iterator[str]:
-            started_ms = time.perf_counter()
             gated_tokens: list[str] = []
             red_flag_category: str | None = None
             citations_meta: list[Any] = []
-            audited = False
-            abort_reason = "client_disconnect"
 
             def _handle(item: dict[str, Any]) -> str:
-                nonlocal red_flag_category, citations_meta, audited, abort_reason
+                nonlocal red_flag_category, citations_meta
                 event_name = item["event"]
                 data = item["data"]
                 if event_name == "red_flag" and isinstance(data, dict):
@@ -372,7 +397,7 @@ def create_clinical_router() -> APIRouter:
                 elif event_name == "citations" and isinstance(data, list):
                     citations_meta = data
                 elif event_name == "error" and isinstance(data, dict):
-                    abort_reason = (
+                    state.abort_reason = (
                         "timeout"
                         if data.get("error") == "knowledge_base_waking"
                         else "model_error"
@@ -385,6 +410,7 @@ def create_clinical_router() -> APIRouter:
                     ]
                     cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
                     index_version = str(data.get("index_version", "unknown"))
+                    state.audited = True
                     safe_record_clinical_audit(
                         repo,
                         sub=verified_profile.sub,
@@ -395,7 +421,6 @@ def create_clinical_router() -> APIRouter:
                         latency_ms=int(data.get("latency_ms", 0)),
                         route_code="clinical_chat",
                     )
-                    audited = True
                     history_saved = persist_completed_turn(
                         history_store,
                         sub=verified_profile.sub,
@@ -419,24 +444,18 @@ def create_clinical_router() -> APIRouter:
                     yield _handle(item)
                 for item in stream_iter:
                     yield _handle(item)
-            except Exception:
-                abort_reason = "model_error"
-                raise
             finally:
-                if not audited:
-                    safe_record_clinical_audit(
-                        repo,
-                        sub=verified_profile.sub,
-                        event_type="CLINICAL_STREAM_ABORTED",
-                        latency_ms=int((time.perf_counter() - started_ms) * 1000),
-                        reason_code=abort_reason,
-                        route_code="clinical_chat",
-                    )
+                close_fn = getattr(stream_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
-        return StreamingResponse(
-            _event_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        return build_audited_sse_response(
+            gen=_event_stream(),
+            state=state,
+            repo=repo,
+            sub=verified_profile.sub,
+            started_ms=started_ms,
+            route_code="clinical_chat",
         )
 
     return router

@@ -102,24 +102,48 @@ class AuthAuditEvent(BaseModel):
     created_at: str
 
 
+ClinicalAuditEventType = Literal[
+    "CLINICAL_QUERY",
+    "CALCULATOR_EXECUTION",
+    "CLINICAL_REQUEST_REFUSED",
+    "CLINICAL_STREAM_ABORTED",
+]
+
+ClinicalAuditReasonCode = Literal[
+    "not_verified",
+    "group_missing",
+    "patient_context",
+    "validation",
+    "db_waking",
+    "other",
+    "client_disconnect",
+    "model_error",
+    "timeout",
+]
+
+ClinicalAuditRouteCode = Literal[
+    "clinical_status",
+    "clinical_chat",
+    "clinical_calculators",
+    "clinical_calculator_exec",
+    "chat_stream",
+    "clinical",
+]
+
+
 class ClinicalAuditEvent(BaseModel):
     """Non-PHI audit entry for clinical chat and calculator invocations."""
 
     sub: str
     event_sk: str
-    event_type: Literal[
-        "CLINICAL_QUERY",
-        "CALCULATOR_EXECUTION",
-        "CLINICAL_REQUEST_REFUSED",
-        "CLINICAL_STREAM_ABORTED",
-    ]
+    event_type: ClinicalAuditEventType
     actor_sub: str
     index_version: str
     cited_chunk_ids: list[str] = Field(default_factory=list)
     honesty_flags: list[str] = Field(default_factory=list)
     latency_ms: int
-    reason_code: str | None = None
-    route_code: str | None = None
+    reason_code: ClinicalAuditReasonCode | None = None
+    route_code: ClinicalAuditRouteCode | None = None
     created_at: str
 
 

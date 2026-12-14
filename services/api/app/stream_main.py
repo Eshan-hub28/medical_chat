@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.auth import (
     ApiJsonError,
+    StreamAuditState,
+    build_audited_sse_response,
     get_repository,
     get_verified_profile,
     install_safe_validation_handler,
@@ -110,21 +112,24 @@ def create_stream_app(
         )
         conv_id = effective_payload.conv_id or str(uuid4())
 
+        started_ms = time.perf_counter()
+        state = StreamAuditState()
+
         def _event_stream() -> Iterator[str]:
-            started_ms = time.perf_counter()
             gated_tokens: list[str] = []
             red_flag_category: str | None = None
             citations_meta: list[Any] = []
-            audited = False
-            abort_reason = "client_disconnect"
-
-            try:
-                for item in chat_orchestrator.stream_chat(
+            stream_iter = iter(
+                chat_orchestrator.stream_chat(
                     effective_payload,
                     wait_for_waking=True,
                     waking_max_wait_s=60.0,
                     waking_interval_s=5.0,
-                ):
+                )
+            )
+
+            try:
+                for item in stream_iter:
                     event_name = item["event"]
                     data = item["data"]
                     if event_name == "red_flag" and isinstance(data, dict):
@@ -136,7 +141,7 @@ def create_stream_app(
                     elif event_name == "citations" and isinstance(data, list):
                         citations_meta = data
                     elif event_name == "error" and isinstance(data, dict):
-                        abort_reason = (
+                        state.abort_reason = (
                             "timeout"
                             if data.get("error") == "knowledge_base_waking"
                             else "model_error"
@@ -149,6 +154,7 @@ def create_stream_app(
                         ]
                         cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
                         index_version = str(data.get("index_version", "unknown"))
+                        state.audited = True
                         safe_record_clinical_audit(
                             repo,
                             sub=verified_profile.sub,
@@ -159,7 +165,6 @@ def create_stream_app(
                             latency_ms=int(data.get("latency_ms", 0)),
                             route_code="chat_stream",
                         )
-                        audited = True
                         history_saved = persist_completed_turn(
                             history_store_dep,
                             sub=verified_profile.sub,
@@ -177,24 +182,18 @@ def create_stream_app(
                         )
                         data = {**data, "conv_id": conv_id, "history_saved": history_saved}
                     yield f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
-            except Exception:
-                abort_reason = "model_error"
-                raise
             finally:
-                if not audited:
-                    safe_record_clinical_audit(
-                        repo,
-                        sub=verified_profile.sub,
-                        event_type="CLINICAL_STREAM_ABORTED",
-                        latency_ms=int((time.perf_counter() - started_ms) * 1000),
-                        reason_code=abort_reason,
-                        route_code="chat_stream",
-                    )
+                close_fn = getattr(stream_iter, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
-        return StreamingResponse(
-            _event_stream(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        return build_audited_sse_response(
+            gen=_event_stream(),
+            state=state,
+            repo=repo,
+            sub=verified_profile.sub,
+            started_ms=started_ms,
+            route_code="chat_stream",
         )
 
     application.include_router(stream_router)

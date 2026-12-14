@@ -5,19 +5,29 @@ from __future__ import annotations
 import json
 import logging
 import sys
-from collections.abc import Mapping, Sequence
+import threading
+import time
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 
+import anyio
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from jwt import InvalidTokenError, PyJWKClient
 
 from app.config import Settings, get_settings
-from app.models import DoctorIdentity, DoctorProfile
+from app.models import (
+    ClinicalAuditEventType,
+    ClinicalAuditReasonCode,
+    ClinicalAuditRouteCode,
+    DoctorIdentity,
+    DoctorProfile,
+)
 from app.repository import DoctorAuthRepository
 
 _SERVICES_ROOT = Path(__file__).resolve().parents[2]
@@ -74,7 +84,7 @@ class ApiJsonError(Exception):
 logger = logging.getLogger(__name__)
 
 
-def clinical_route_code(path: str) -> str | None:
+def clinical_route_code(path: str) -> ClinicalAuditRouteCode | None:
     """Map protected clinical paths to fixed non-PII audit route codes."""
     if path == "/clinical/status":
         return "clinical_status"
@@ -93,18 +103,13 @@ def safe_record_clinical_audit(
     repo: DoctorAuthRepository | None,
     *,
     sub: str,
-    event_type: Literal[
-        "CLINICAL_QUERY",
-        "CALCULATOR_EXECUTION",
-        "CLINICAL_REQUEST_REFUSED",
-        "CLINICAL_STREAM_ABORTED",
-    ],
+    event_type: ClinicalAuditEventType,
     index_version: str = "",
     cited_chunk_ids: Sequence[str] | None = None,
     honesty_flags: Sequence[str] | None = None,
     latency_ms: int = 0,
-    reason_code: str | None = None,
-    route_code: str | None = None,
+    reason_code: ClinicalAuditReasonCode | None = None,
+    route_code: ClinicalAuditRouteCode | None = None,
 ) -> None:
     """Write clinical audit entry; log error code only on failure without changing response."""
     if repo is None:
@@ -122,6 +127,99 @@ def safe_record_clinical_audit(
         )
     except Exception as exc:
         logger.warning("clinical_audit_write_failed error=%s", type(exc).__name__)
+
+
+@dataclass
+class StreamAuditState:
+    """Shared outcome state across sync SSE generator, async wrapper, and ASGI response."""
+
+    audited: bool = False
+    abort_reason: ClinicalAuditReasonCode = "client_disconnect"
+
+
+_STREAM_EOF = object()
+
+
+class _AuditedStreamingResponse(StreamingResponse):
+    """StreamingResponse ensuring unstarted/cancelled streams still close and audit once."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[str],
+        *,
+        on_close_sync: Callable[[], None],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(content, **kwargs)
+        self._on_close_sync = on_close_sync
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self._on_close_sync)
+
+
+def build_audited_sse_response(
+    *,
+    gen: Iterator[str],
+    state: StreamAuditState,
+    repo: DoctorAuthRepository | None,
+    sub: str,
+    started_ms: float,
+    route_code: ClinicalAuditRouteCode,
+) -> StreamingResponse:
+    """Wrap sync SSE generator in an async wrapper that guarantees exactly one audit row."""
+    audit_lock = threading.Lock()
+
+    def _close_and_audit_once() -> None:
+        try:
+            close_fn = getattr(gen, "close", None)
+            if callable(close_fn):
+                close_fn()
+        finally:
+            reason_to_audit: ClinicalAuditReasonCode | None = None
+            with audit_lock:
+                if not state.audited:
+                    state.audited = True
+                    reason_to_audit = state.abort_reason
+            if reason_to_audit is not None:
+                safe_record_clinical_audit(
+                    repo,
+                    sub=sub,
+                    event_type="CLINICAL_STREAM_ABORTED",
+                    latency_ms=int((time.perf_counter() - started_ms) * 1000),
+                    reason_code=reason_to_audit,
+                    route_code=route_code,
+                )
+
+    def _next_item() -> Any:
+        return next(gen, _STREAM_EOF)
+
+    async def _async_stream() -> AsyncIterator[str]:
+        try:
+            while True:
+                item = await anyio.to_thread.run_sync(_next_item)
+                if item is _STREAM_EOF:
+                    break
+                yield item
+        except anyio.get_cancelled_exc_class():
+            raise
+        except Exception:
+            if state.abort_reason == "client_disconnect":
+                state.abort_reason = "model_error"
+            raise
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_close_and_audit_once)
+
+    return _AuditedStreamingResponse(
+        _async_stream(),
+        on_close_sync=_close_and_audit_once,
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 def _resolve_signed_in_sub(request: Request) -> str | None:

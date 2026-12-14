@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 
@@ -1242,7 +1243,6 @@ def test_b4_moto_audit_refused_aborted_conditional_put_and_failure_resilience(
 
     import boto3
     from moto import mock_aws
-    from orchestrator.models import OrchestratorRequest
     from orchestrator.retrieval import KnowledgeBaseWaking
 
     from app.history_store import SqliteChatHistoryStore
@@ -1448,29 +1448,49 @@ def test_b4_moto_audit_refused_aborted_conditional_put_and_failure_resilience(
         with pytest.raises(RuntimeError, match="unexpected_stream_crash"):
             stream_client.post("/api/chat/stream", json={"query": "Dose"})
 
-        # 7. Early client disconnect -> CLINICAL_STREAM_ABORTED(client_disconnect)
+        # 7. Real ASGI disconnect after first chunk -> CLINICAL_STREAM_ABORTED(client_disconnect)
         mode["behavior"] = "normal"
-        # Call stream route handler directly and close its iterator after first chunk
-        endpoint = next(
-            ctx.endpoint
-            for r in stream_app.routes
-            if hasattr(r, "effective_route_contexts")
-            for ctx in r.effective_route_contexts()
-            if ctx.path == "/api/chat/stream"
-        )
-        resp = endpoint(
-            payload=OrchestratorRequest(query="Dose", stream=True),
-            verified_profile=repo.get_profile("doc-ok"),
-            repo=repo,
-            history_store_dep=hist,
-            chat_orchestrator=orch,
-        )
-        async def _disconnect_early() -> None:
-            gen = resp.body_iterator
-            await gen.__anext__()
-            await gen.aclose()
 
-        asyncio.run(_disconnect_early())
+        async def _asgi_disconnect_after_one_chunk(app: Any, path: str) -> list[bytes]:
+            disconnect_ev = anyio.Event()
+            req_sent = False
+            chunks: list[bytes] = []
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.1"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode("ascii"),
+                "query_string": b"",
+                "headers": [(b"content-type", b"application/json")],
+                "client": ("127.0.0.1", 12345),
+                "server": ("testserver", 80),
+            }
+            payload_bytes = json.dumps({"query": "Dose", "stream": True}).encode("utf-8")
+
+            async def receive() -> dict[str, Any]:
+                nonlocal req_sent
+                if not req_sent:
+                    req_sent = True
+                    return {"type": "http.request", "body": payload_bytes, "more_body": False}
+                await disconnect_ev.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message: dict[str, Any]) -> None:
+                if message["type"] == "http.response.body" and message.get("body"):
+                    chunks.append(bytes(message["body"]))
+                    disconnect_ev.set()
+                    await anyio.sleep(0)
+
+            await app(scope, receive, send)
+            return chunks
+
+        body_chunks = anyio.run(_asgi_disconnect_after_one_chunk, stream_app, "/api/chat/stream")
+        assert len(body_chunks) == 1
+        # Verify ABORTED row exists IMMEDIATELY before any gc.collect()
+        assert repo.list_clinical_audit_events("doc-ok")[-1].event_type == "CLINICAL_STREAM_ABORTED"
 
         # 8. Normal completed stream -> CLINICAL_QUERY
         r_done = stream_client.post("/api/chat/stream", json={"query": "Dose"})
@@ -1523,3 +1543,382 @@ def test_b4_moto_audit_refused_aborted_conditional_put_and_failure_resilience(
         r_resilient = api_client.post("/clinical/chat", json={"query": "Dose", "stream": False})
         assert r_resilient.status_code == 200
         assert "clinical_audit_write_failed" in caplog.text
+
+
+async def _run_asgi_stream_disconnect(
+    app: Any,
+    *,
+    path: str,
+    disconnect_after_chunks: int,
+    release_block: threading.Event | None = None,
+) -> tuple[int, list[bytes]]:
+    disconnect_ev = anyio.Event()
+    req_sent = False
+    status_code = 0
+    chunks: list[bytes] = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.1"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    payload_bytes = json.dumps({"query": "Dose", "stream": True}).encode("utf-8")
+
+    async def receive() -> dict[str, Any]:
+        nonlocal req_sent
+        if not req_sent:
+            req_sent = True
+            return {"type": "http.request", "body": payload_bytes, "more_body": False}
+        await disconnect_ev.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = int(message["status"])
+            if disconnect_after_chunks == 0:
+                disconnect_ev.set()
+                if release_block is not None:
+                    release_block.set()
+                await anyio.sleep(0)
+        elif message["type"] == "http.response.body" and message.get("body"):
+            chunks.append(bytes(message["body"]))
+            if len(chunks) >= disconnect_after_chunks:
+                disconnect_ev.set()
+                if release_block is not None:
+                    release_block.set()
+                await anyio.sleep(0)
+
+    await app(scope, receive, send)
+    return status_code, chunks
+
+
+def test_f1_asgi_disconnect_before_and_after_chunk_pre_first_token_error_and_boto_config(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    from app.history_store import SqliteChatHistoryStore
+    from app.repository import DynamoDoctorAuthRepository, dynamodb_boto_config
+    from app.stream_main import create_stream_app
+
+    # 1. Verify audit DynamoDoctorAuthRepository uses the shared short boto config
+    captured: dict[str, Any] = {}
+
+    class _DummyDdbResource:
+        def Table(self, name: str) -> str:
+            return name
+
+    def _fake_boto3_resource(service: str, **kwargs: Any) -> _DummyDdbResource:
+        captured["service"] = service
+        captured["kwargs"] = kwargs
+        return _DummyDdbResource()
+
+    import boto3
+
+    monkeypatch.setattr(boto3, "resource", _fake_boto3_resource)
+    DynamoDoctorAuthRepository(
+        profiles_table_name="p",
+        audit_table_name="a",
+        region_name="ap-south-1",
+    )
+    assert captured["service"] == "dynamodb"
+    cfg = captured["kwargs"]["config"]
+    expected_cfg = dynamodb_boto_config()
+    assert cfg.retries == expected_cfg.retries == {"max_attempts": 2}
+    assert cfg.connect_timeout == expected_cfg.connect_timeout == 2
+    assert cfg.read_timeout == expected_cfg.read_timeout == 3
+
+    # 2. Real ASGI disconnect tests on BOTH /api/chat/stream and /clinical/chat SSE
+    repo = SqliteDoctorAuthRepository(str(tmp_path / "f1.db"))
+    hist = SqliteChatHistoryStore(str(tmp_path / "f1_hist.db"))
+    repo.submit_verification(
+        sub="doc-f1",
+        email="f1@h.in",
+        full_name="Dr. F1",
+        nmc_registration_no="KMC-9001",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Medicine",
+    )
+    repo.apply_decision(
+        target_sub="doc-f1", reviewer_sub="admin-1", decision="VERIFIED", reason="ok"
+    )
+
+    state_ctrl: dict[str, Any] = {
+        "mode": "normal",
+        "gate": None,
+        "gen_closed": [],
+    }
+
+    class _DisconnectOrch:
+        enable_diagnosis_cds = False
+
+        def stream_chat(self, _req: Any, **_kw: Any) -> Any:
+            if state_ctrl["mode"] == "pre_token_crash":
+                raise RuntimeError("pre_first_token_boom")
+
+            def _gen() -> Any:
+                try:
+                    if state_ctrl["mode"] == "wait_before_first":
+                        gate: threading.Event = state_ctrl["gate"]
+                        gate.wait(timeout=2.0)
+                    yield {"event": "citations", "data": []}
+                    yield {"event": "token", "data": {"text": "First sentence."}}
+                    if state_ctrl["mode"] == "wait_before_second":
+                        gate2: threading.Event = state_ctrl["gate"]
+                        gate2.wait(timeout=2.0)
+                    yield {"event": "token", "data": {"text": "Second sentence."}}
+                    yield {
+                        "event": "done",
+                        "data": {
+                            "cited_chunk_ids": [],
+                            "honesty_flags": [],
+                            "latency_ms": 5,
+                            "index_version": "v1",
+                        },
+                    }
+                finally:
+                    state_ctrl["gen_closed"].append(state_ctrl["mode"])
+
+            return _gen()
+
+    orch = _DisconnectOrch()
+    api_app = create_app(Settings(), repository=repo, orchestrator=orch, history_store=hist)
+    stream_app = create_stream_app(
+        Settings(), repository=repo, orchestrator=orch, history_store=hist
+    )
+    ident = DoctorIdentity(sub="doc-f1", email="f1@h.in", groups=["VerifiedDoctor"])
+    api_app.dependency_overrides[get_current_doctor] = lambda: ident
+    stream_app.dependency_overrides[get_current_doctor] = lambda: ident
+
+    # (a) Client disconnects BEFORE first chunk (never started vs waiting) on both paths
+    for app_obj, path in ((stream_app, "/api/chat/stream"), (api_app, "/clinical/chat")):
+        gate_before = threading.Event()
+        state_ctrl["mode"] = "wait_before_first" if path == "/api/chat/stream" else "normal"
+        state_ctrl["gate"] = gate_before
+        before_cnt = len(repo.list_clinical_audit_events("doc-f1"))
+        status_code, chunks = anyio.run(
+            lambda a=app_obj, p=path, g=gate_before: _run_asgi_stream_disconnect(
+                a, path=p, disconnect_after_chunks=0, release_block=g
+            )
+        )
+        assert status_code == 200
+        assert chunks == []
+        events_now = repo.list_clinical_audit_events("doc-f1")
+        assert len(events_now) == before_cnt + 1
+        assert (events_now[-1].event_type, events_now[-1].reason_code) == (
+            "CLINICAL_STREAM_ABORTED",
+            "client_disconnect",
+        )
+
+    # (b) Client disconnects AFTER first chunk on both paths
+    for app_obj, path in ((stream_app, "/api/chat/stream"), (api_app, "/clinical/chat")):
+        gate_after = threading.Event()
+        state_ctrl["mode"] = "wait_before_second"
+        state_ctrl["gate"] = gate_after
+        before_cnt = len(repo.list_clinical_audit_events("doc-f1"))
+        status_code, chunks = anyio.run(
+            lambda a=app_obj, p=path, g=gate_after: _run_asgi_stream_disconnect(
+                a, path=p, disconnect_after_chunks=1, release_block=g
+            )
+        )
+        assert status_code == 200
+        assert len(chunks) >= 1
+        events_now = repo.list_clinical_audit_events("doc-f1")
+        assert len(events_now) == before_cnt + 1
+        assert (events_now[-1].event_type, events_now[-1].reason_code) == (
+            "CLINICAL_STREAM_ABORTED",
+            "client_disconnect",
+        )
+
+    # (c) Pre-first-token model error in /clinical/chat SSE pre-buffer loop
+    state_ctrl["mode"] = "pre_token_crash"
+    before_cnt = len(repo.list_clinical_audit_events("doc-f1"))
+    with pytest.raises(RuntimeError, match="pre_first_token_boom"):
+        TestClient(api_app).post("/clinical/chat", json={"query": "Dose", "stream": True})
+    events_now = repo.list_clinical_audit_events("doc-f1")
+    assert len(events_now) == before_cnt + 1
+    assert (events_now[-1].event_type, events_now[-1].reason_code, events_now[-1].route_code) == (
+        "CLINICAL_STREAM_ABORTED",
+        "model_error",
+        "clinical_chat",
+    )
+
+    # (d) Normal completed streams write ONLY CLINICAL_QUERY (never a second row after done)
+    state_ctrl["mode"] = "normal"
+    for app_obj, path in ((stream_app, "/api/chat/stream"), (api_app, "/clinical/chat")):
+        before_cnt = len(repo.list_clinical_audit_events("doc-f1"))
+        r_ok = TestClient(app_obj).post(path, json={"query": "Dose", "stream": True})
+        assert r_ok.status_code == 200
+        events_now = repo.list_clinical_audit_events("doc-f1")
+        assert len(events_now) == before_cnt + 1
+        assert events_now[-1].event_type == "CLINICAL_QUERY"
+
+
+def test_f2_detector_word_boundaries_and_allow_list_all_three_paths(tmp_path: Path) -> None:
+    api_client, stream_client, _, _, classify_q, _, _ = _seed_d041_apps(tmp_path)
+
+    must_refuse = (
+        "[Ptcontext: 60y] dose?",
+        "[Patientcontext: 60y]",
+        "[Pt: 60y] dose?",
+        "[Patient context: 60y male eGFR 25] metformin dose?",
+        "Patient context: 60y male eGFR 25] metformin dose?",
+        "[Pt\u3164context: 60y] dose?",
+        "[patient details: 70kg] dose?",
+        "<patient_context>60y</patient_context> dose?",
+    )
+    for bad in must_refuse:
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r = client.post(path, json={"query": bad, "stream": stream_val})
+            assert r.status_code == 422, f"Expected 422 for {bad!r} on {path}"
+            assert r.json() == {"error": "patient_context_in_query"}
+    assert classify_q == []
+
+    must_allow = (
+        "[Inpatient dosing: IV] vancomycin?",
+        "[Outpatient setting: CKD 3] metformin dose?",
+        "Dose for outpatient context: CKD?",
+        "Per guideline [contextual note: adults] dose?",
+        "How does patient context change dosing?",
+        "What is the usual adult dose of metformin?",
+        "Explain context-sensitive half-time",
+        "What details matter in a drug history?",
+        "Is pt/INR monitoring needed with warfarin?",
+    )
+    for ok_q in must_allow:
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r_ok = client.post(path, json={"query": ok_q, "stream": stream_val})
+            assert r_ok.status_code == 200, f"Expected 200 for {ok_q!r} on {path}"
+
+
+def test_f3_empty_user_history_turn_returns_422_invalid_history_with_validation_audit(
+    tmp_path: Path,
+) -> None:
+    api_client, stream_client, repo, _, classify_q, _, _ = _seed_d041_apps(tmp_path)
+
+    for empty_turn in ("   ", "\u200b"):
+        before_cnt = len(repo.list_clinical_audit_events("doc-d041-1"))
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r = client.post(
+                path,
+                json={
+                    "query": "Usual adult dose?",
+                    "session_history": [{"role": "user", "content": empty_turn}],
+                    "stream": stream_val,
+                },
+            )
+            assert r.status_code == 422
+            assert r.json() == {"error": "invalid_history"}
+
+        new_events = repo.list_clinical_audit_events("doc-d041-1")[before_cnt:]
+        assert [(e.event_type, e.reason_code) for e in new_events] == [
+            ("CLINICAL_REQUEST_REFUSED", "validation"),
+            ("CLINICAL_REQUEST_REFUSED", "validation"),
+            ("CLINICAL_REQUEST_REFUSED", "validation"),
+        ]
+    assert classify_q == []
+
+
+def test_f4_clinical_audit_event_rejects_unknown_reason_or_route_code(tmp_path: Path) -> None:
+    import boto3
+    from moto import mock_aws
+    from pydantic import ValidationError
+
+    from app.models import ClinicalAuditEvent
+    from app.repository import DynamoDoctorAuthRepository
+
+    with pytest.raises(ValidationError):
+        ClinicalAuditEvent(
+            sub="doc-1",
+            event_sk="2026-12-14T00:00:00Z#CLINICAL#1234abcd",
+            event_type="CLINICAL_REQUEST_REFUSED",
+            actor_sub="doc-1",
+            index_version="",
+            latency_ms=0,
+            reason_code="free_text_reason",  # type: ignore[arg-type]
+            route_code="clinical_chat",
+            created_at="2026-12-14T00:00:00Z",
+        )
+
+    with pytest.raises(ValidationError):
+        ClinicalAuditEvent(
+            sub="doc-1",
+            event_sk="2026-12-14T00:00:00Z#CLINICAL#1234abcd",
+            event_type="CLINICAL_REQUEST_REFUSED",
+            actor_sub="doc-1",
+            index_version="",
+            latency_ms=0,
+            reason_code="validation",
+            route_code="/clinical/secret-route",  # type: ignore[arg-type]
+            created_at="2026-12-14T00:00:00Z",
+        )
+
+    sql_repo = SqliteDoctorAuthRepository(str(tmp_path / "f4.db"))
+    with pytest.raises(ValidationError):
+        sql_repo.record_clinical_audit(
+            sub="doc-1",
+            event_type="CLINICAL_REQUEST_REFUSED",
+            index_version="",
+            cited_chunk_ids=[],
+            honesty_flags=[],
+            latency_ms=0,
+            reason_code="invented_reason",  # type: ignore[arg-type]
+            route_code="clinical_chat",
+        )
+
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name="ap-south-1")
+        ddb.create_table(
+            TableName="docpedia-chat-dev-doctor-profiles",
+            KeySchema=[{"AttributeName": "sub", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "sub", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb.create_table(
+            TableName="docpedia-chat-dev-auth-audit",
+            KeySchema=[
+                {"AttributeName": "sub", "KeyType": "HASH"},
+                {"AttributeName": "event_sk", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "sub", "AttributeType": "S"},
+                {"AttributeName": "event_sk", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb_repo = DynamoDoctorAuthRepository(
+            profiles_table_name="docpedia-chat-dev-doctor-profiles",
+            audit_table_name="docpedia-chat-dev-auth-audit",
+            region_name="ap-south-1",
+            ddb_resource=ddb,
+        )
+        with pytest.raises(ValidationError):
+            ddb_repo.record_clinical_audit(
+                sub="doc-1",
+                event_type="CLINICAL_STREAM_ABORTED",
+                index_version="",
+                cited_chunk_ids=[],
+                honesty_flags=[],
+                latency_ms=0,
+                reason_code="client_disconnect",
+                route_code="unknown_route",  # type: ignore[arg-type]
+            )

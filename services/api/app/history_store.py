@@ -23,6 +23,7 @@ from app.models import (
     HistoryListResponse,
     HistoryTurn,
 )
+from app.repository import dynamodb_boto_config
 
 _SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(_SERVICES_ROOT) not in sys.path:
@@ -55,8 +56,8 @@ _PATIENT_CONTEXT_PREFIX_RE = re.compile(
 )
 _PATIENT_CONTEXT_DETECT_RE = re.compile(
     r"<\s*/?\s*patient[\s_\-]*context"
-    r"|patient[\s_\-]*context\s*[\]:=;>\-\u2013\u2014]"
-    r"|(?:[*_]*\[\s*[^\[\]:\n]*(?:\bpt\b|patient|context|details)[^\[\]:\n]*:)",
+    r"|\bpatient[\s_\-]*context\s*[\]:=;>\-\u2013\u2014]"
+    r"|(?:[*_]*\[\s*[^\[\]:\n]*(?:\bpt|\bpatient|context\b|\bdetails\b)[^\[\]:\n]*:)",
     re.IGNORECASE,
 )
 
@@ -185,10 +186,7 @@ def _decode_offset_token(token: str | None) -> int:
         return 0
 
 
-def _dynamodb_boto_config() -> Any:
-    from botocore.config import Config  # type: ignore[import-not-found, import-untyped]
-
-    return Config(retries={"max_attempts": 2}, connect_timeout=2, read_timeout=3)
+_dynamodb_boto_config = dynamodb_boto_config
 
 
 class ChatHistoryStore(Protocol):
