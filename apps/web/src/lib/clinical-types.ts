@@ -61,6 +61,8 @@ export interface OrchestratorResponse {
   answer: string;
   red_flag: RedFlagAlert;
   citations: CitationMetadata[];
+  cited_chunk_ids?: string[];
+  retrieved_chunk_ids?: string[];
   honesty_flags: HonestyFlag[];
   intent?: string;
   index_version: string;

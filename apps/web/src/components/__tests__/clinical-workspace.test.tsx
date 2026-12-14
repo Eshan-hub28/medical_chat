@@ -3319,4 +3319,594 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     });
     expect(screen.queryByText(/unexpected token/i)).not.toBeInTheDocument();
   });
+
+  it("C2: shows 'This answer has no citations.' when cited_chunk_ids is empty (live + loaded) and keeps '[KDIGO]' plain in finished answers", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const savedConvId = "550e8400-e29b-41d4-a716-4466554400c2";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-c2",
+              email: "dr.c2@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-c2",
+                email: "dr.c2@hospital.in",
+                full_name: "Dr. C2",
+                nmc_registration_no: "KMC/2021/3002",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history?")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: savedConvId,
+                  title: "Loaded turn with uncited citation rows",
+                  specialty: "General / Internal Medicine",
+                  created_at: "2026-12-09T10:00:00Z",
+                  updated_at: "2026-12-09T10:01:00Z",
+                  turn_count: 1,
+                  expires_at: 2_000_000_000,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url === `http://localhost:8000/history/${savedConvId}`) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversation: {
+                conv_id: savedConvId,
+                title: "Loaded turn with uncited citation rows",
+                specialty: "General / Internal Medicine",
+                created_at: "2026-12-09T10:00:00Z",
+                updated_at: "2026-12-09T10:01:00Z",
+                turn_count: 1,
+                expires_at: 2_000_000_000,
+              },
+              turns: [
+                {
+                  conv_id: savedConvId,
+                  turn_id: "t1",
+                  question_text: "CKD staging overview?",
+                  answer_text: "Refer to [KDIGO] classification for CKD staging.",
+                  citations: [
+                    {
+                      chunk_id: "c_unused_row",
+                      title: "Stale Stored Passage",
+                      source_org: "openFDA",
+                      year: 2025,
+                      section: "Dosage",
+                      source_url: "",
+                      evidence_tier: 1,
+                      license: "Public Domain",
+                      commercial_use: true,
+                      needs_freshness_review: false,
+                    },
+                  ],
+                  cited_chunk_ids: [],
+                  honesty_flag_codes: [],
+                  red_flag_category: null,
+                  index_version: "pgvector-v1",
+                  truncated: false,
+                  fallback_used: false,
+                  created_at: "2026-12-09T10:00:00Z",
+                  expires_at: 2_000_000_000,
+                },
+              ],
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "text/event-stream" }),
+            body: makeSseStream([
+              {
+                event: "token",
+                data: {
+                  text: "Use [KDIGO] terminology in nephrology documentation.",
+                },
+              },
+              {
+                event: "citations",
+                data: [
+                  {
+                    chunk_id: "c_stale_retrieved",
+                    source_org: "openFDA",
+                    title: "Metformin",
+                    year: 2025,
+                    evidence_tier: 1,
+                    source_url: "",
+                    parent_section: "Warnings",
+                    needs_freshness_review: false,
+                    text: "Should be filtered out when cited_chunk_ids is empty.",
+                  },
+                ],
+              },
+              {
+                event: "honesty_flags",
+                data: [],
+              },
+              {
+                event: "done",
+                data: {
+                  index_version: "pgvector-v1",
+                  cited_chunk_ids: [],
+                  retrieved_chunk_ids: ["c_stale_retrieved"],
+                  fallback_used: false,
+                  latency_ms: 15,
+                  conv_id: "550e8400-e29b-41d4-a716-4466554400c9",
+                  history_saved: true,
+                },
+              },
+            ]),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    // Live stream with cited_chunk_ids: []
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Ask live with zero cited ids" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Use \[KDIGO\] terminology in nephrology documentation\./)
+      ).toBeInTheDocument();
+      expect(screen.getByText("This answer has no citations.")).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole("button", { name: /inspect citation kdigo/i })
+    ).not.toBeInTheDocument();
+
+    // Loaded history turn with cited_chunk_ids: [] but non-empty stored citations
+    fireEvent.click(
+      screen.getByRole("button", { name: /^loaded turn with uncited citation rows/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Refer to \[KDIGO\] classification for CKD staging\./)
+      ).toBeInTheDocument();
+      expect(screen.getByText("This answer has no citations.")).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByRole("button", { name: /inspect citation kdigo/i })
+    ).not.toBeInTheDocument();
+  });
+
+  it("C3: clicking an older answer pill (mouseDown/mouseUp/click) pins drawer header while a new answer arrives (live and loaded from history)", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const savedConvId = "550e8400-e29b-41d4-a716-4466554400c3";
+    const encoder = new TextEncoder();
+    let chatCall = 0;
+    let stream2Controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+    const emitSse = (
+      ctrl: ReadableStreamDefaultController<Uint8Array>,
+      events: Array<{ event: string; data: unknown }>
+    ) => {
+      ctrl.enqueue(
+        encoder.encode(
+          events
+            .map((e) => `event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`)
+            .join("")
+        )
+      );
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-c3",
+              email: "dr.c3@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-c3",
+                email: "dr.c3@hospital.in",
+                full_name: "Dr. C3",
+                nmc_registration_no: "KMC/2021/3003",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history?")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: savedConvId,
+                  title: "Loaded multi-turn consult",
+                  specialty: "General / Internal Medicine",
+                  created_at: "2026-12-09T10:00:00Z",
+                  updated_at: "2026-12-09T10:05:00Z",
+                  turn_count: 2,
+                  expires_at: 2_000_000_000,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url === `http://localhost:8000/history/${savedConvId}`) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversation: {
+                conv_id: savedConvId,
+                title: "Loaded multi-turn consult",
+                specialty: "General / Internal Medicine",
+                created_at: "2026-12-09T10:00:00Z",
+                updated_at: "2026-12-09T10:05:00Z",
+                turn_count: 2,
+                expires_at: 2_000_000_000,
+              },
+              turns: [
+                {
+                  conv_id: savedConvId,
+                  turn_id: "t-old",
+                  question_text: "Older history question?",
+                  answer_text: "Metformin label details [c_hist_1].",
+                  citations: [
+                    {
+                      chunk_id: "c_hist_1",
+                      title: "Hist Old",
+                      source_org: "openFDA",
+                      year: 2024,
+                      section: "Dosing",
+                      source_url: "",
+                      evidence_tier: 1,
+                      license: "Public Domain",
+                      commercial_use: true,
+                      needs_freshness_review: false,
+                    },
+                  ],
+                  cited_chunk_ids: ["c_hist_1"],
+                  honesty_flag_codes: [],
+                  red_flag_category: null,
+                  index_version: "pgvector-v1",
+                  truncated: false,
+                  fallback_used: false,
+                  created_at: "2026-12-09T10:00:00Z",
+                  expires_at: 2_000_000_000,
+                },
+                {
+                  conv_id: savedConvId,
+                  turn_id: "t-latest",
+                  question_text: "Latest history question?",
+                  answer_text: "Statin interaction guidance [c_hist_2].",
+                  citations: [
+                    {
+                      chunk_id: "c_hist_2",
+                      title: "Hist New",
+                      source_org: "DailyMed",
+                      year: 2025,
+                      section: "Interactions",
+                      source_url: "",
+                      evidence_tier: 1,
+                      license: "Public Domain",
+                      commercial_use: true,
+                      needs_freshness_review: false,
+                    },
+                  ],
+                  cited_chunk_ids: ["c_hist_2"],
+                  honesty_flag_codes: [],
+                  red_flag_category: null,
+                  index_version: "pgvector-v1",
+                  truncated: false,
+                  fallback_used: false,
+                  created_at: "2026-12-09T10:05:00Z",
+                  expires_at: 2_000_000_000,
+                },
+              ],
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          chatCall += 1;
+          if (chatCall === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "text/event-stream" }),
+              body: makeSseStream([
+                { event: "token", data: { text: "Live answer one [c_live_1]." } },
+                {
+                  event: "citations",
+                  data: [
+                    {
+                      chunk_id: "c_live_1",
+                      source_org: "openFDA",
+                      title: "Live Src 1",
+                      year: 2025,
+                      evidence_tier: 1,
+                      source_url: "",
+                      parent_section: "Dosing",
+                      needs_freshness_review: false,
+                      text: "Passage 1",
+                    },
+                  ],
+                },
+                { event: "honesty_flags", data: [] },
+                {
+                  event: "done",
+                  data: {
+                    index_version: "pgvector-v1",
+                    cited_chunk_ids: ["c_live_1"],
+                    retrieved_chunk_ids: ["c_live_1"],
+                    fallback_used: false,
+                    latency_ms: 10,
+                  },
+                },
+              ]),
+            });
+          }
+          if (chatCall === 2 || chatCall === 3) {
+            const isHistFollowUp = chatCall === 3;
+            const cid = isHistFollowUp ? "c_hist_3" : "c_live_2";
+            const answerTxt = isHistFollowUp
+              ? "Loaded follow-up answer [c_hist_3]."
+              : "Streaming answer two [c_live_2].";
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "text/event-stream" }),
+              body: new ReadableStream<Uint8Array>({
+                start(controller) {
+                  stream2Controller = controller;
+                  emitSse(controller, [{ event: "token", data: { text: "Partial... " } }]);
+                },
+              }),
+              _finishStream: () => {
+                if (stream2Controller) {
+                  emitSse(stream2Controller, [
+                    { event: "token", data: { text: answerTxt } },
+                    {
+                      event: "citations",
+                      data: [
+                        {
+                          chunk_id: cid,
+                          source_org: "DailyMed",
+                          title: `Src ${cid}`,
+                          year: 2025,
+                          evidence_tier: 1,
+                          source_url: "",
+                          parent_section: "Warnings",
+                          needs_freshness_review: false,
+                          text: `Passage ${cid}`,
+                        },
+                      ],
+                    },
+                    { event: "honesty_flags", data: [] },
+                    {
+                      event: "done",
+                      data: {
+                        index_version: "pgvector-v1",
+                        cited_chunk_ids: [cid],
+                        retrieved_chunk_ids: [cid],
+                        fallback_used: false,
+                        latency_ms: 12,
+                      },
+                    },
+                  ]);
+                  stream2Controller.close();
+                  stream2Controller = null;
+                }
+              },
+            });
+          }
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    // Live conversation: Answer 1 then Answer 2 streaming while older Answer 1 pill is clicked
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Older live question?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /inspect citation c_live_1/i })
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("Citations for: Older live question?")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Second live question?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Partial\.\.\./)).toBeInTheDocument();
+    });
+
+    const olderLivePill = screen.getByRole("button", {
+      name: /inspect citation c_live_1/i,
+    });
+    fireEvent.mouseDown(olderLivePill);
+    fireEvent.mouseUp(olderLivePill);
+    fireEvent.click(olderLivePill);
+    expect(screen.getByText("Citations for: Older live question?")).toBeInTheDocument();
+
+    // Finish Answer 2 while pinned to Older live question
+    if (stream2Controller) {
+      const ctrl: ReadableStreamDefaultController<Uint8Array> = stream2Controller;
+      emitSse(ctrl, [
+        { event: "token", data: { text: "Streaming answer two [c_live_2]." } },
+        {
+          event: "citations",
+          data: [
+            {
+              chunk_id: "c_live_2",
+              source_org: "DailyMed",
+              title: "Src c_live_2",
+              year: 2025,
+              evidence_tier: 1,
+              source_url: "",
+              parent_section: "Warnings",
+              needs_freshness_review: false,
+              text: "Passage c_live_2",
+            },
+          ],
+        },
+        { event: "honesty_flags", data: [] },
+        {
+          event: "done",
+          data: {
+            index_version: "pgvector-v1",
+            cited_chunk_ids: ["c_live_2"],
+            retrieved_chunk_ids: ["c_live_2"],
+            fallback_used: false,
+            latency_ms: 12,
+          },
+        },
+      ]);
+      ctrl.close();
+      stream2Controller = null;
+    }
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /inspect citation c_live_2/i })
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("Citations for: Older live question?")).toBeInTheDocument();
+
+    // Loaded from history: click older turn pill (mouseDown/mouseUp/click), then stream new answer
+    fireEvent.click(
+      screen.getByRole("button", { name: /^loaded multi-turn consult/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /inspect citation c_hist_1/i })
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("Citations for: Latest history question?")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Third loaded follow-up?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(stream2Controller).not.toBeNull();
+    });
+
+    const olderHistPill = screen.getByRole("button", {
+      name: /inspect citation c_hist_1/i,
+    });
+    fireEvent.mouseDown(olderHistPill);
+    fireEvent.mouseUp(olderHistPill);
+    fireEvent.click(olderHistPill);
+    expect(screen.getByText("Citations for: Older history question?")).toBeInTheDocument();
+
+    if (stream2Controller) {
+      const ctrl: ReadableStreamDefaultController<Uint8Array> = stream2Controller;
+      emitSse(ctrl, [
+        { event: "token", data: { text: "Loaded follow-up answer [c_hist_3]." } },
+        {
+          event: "citations",
+          data: [
+            {
+              chunk_id: "c_hist_3",
+              source_org: "DailyMed",
+              title: "Src c_hist_3",
+              year: 2025,
+              evidence_tier: 1,
+              source_url: "",
+              parent_section: "Warnings",
+              needs_freshness_review: false,
+              text: "Passage c_hist_3",
+            },
+          ],
+        },
+        { event: "honesty_flags", data: [] },
+        {
+          event: "done",
+          data: {
+            index_version: "pgvector-v1",
+            cited_chunk_ids: ["c_hist_3"],
+            retrieved_chunk_ids: ["c_hist_3"],
+            fallback_used: false,
+            latency_ms: 14,
+          },
+        },
+      ]);
+      ctrl.close();
+      stream2Controller = null;
+    }
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: /inspect citation c_hist_3/i })
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText("Citations for: Older history question?")).toBeInTheDocument();
+  });
 });

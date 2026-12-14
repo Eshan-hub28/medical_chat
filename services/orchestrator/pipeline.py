@@ -418,13 +418,17 @@ class ClinicalOrchestrator:
         # Step 6: Run 3 deterministic honesty flags alongside gate removals
         flags = gate_flags + check_honesty_flags(answer_text, retrieval.citations)
         cited_ids = extract_cited_chunk_ids(answer_text, retrieval.citations)
+        cited_id_set = set(cited_ids)
+        cited_citations = [
+            c for c in retrieval.citations if c.chunk_id in cited_id_set
+        ]
         retrieved_ids = [c.chunk_id for c in retrieval.citations]
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         return OrchestratorResponse(
             answer=answer_text,
             red_flag=red_flag,
-            citations=retrieval.citations,
+            citations=cited_citations,
             cited_chunk_ids=cited_ids,
             retrieved_chunk_ids=retrieved_ids,
             honesty_flags=flags,
@@ -584,12 +588,14 @@ class ClinicalOrchestrator:
         answer_text = "".join(full_chunks)
         flags = gate_flags + check_honesty_flags(answer_text, citations)
         cited_ids = extract_cited_chunk_ids(answer_text, citations)
+        cited_id_set = set(cited_ids)
+        cited_citations = [c for c in citations if c.chunk_id in cited_id_set]
         retrieved_ids = [c.chunk_id for c in citations]
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         yield {
             "event": "citations",
-            "data": [c.model_dump() for c in citations],
+            "data": [c.model_dump() for c in cited_citations],
         }
         yield {
             "event": "honesty_flags",

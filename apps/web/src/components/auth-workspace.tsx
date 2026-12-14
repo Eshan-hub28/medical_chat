@@ -209,10 +209,12 @@ export function AuthWorkspace({
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
 
-  const [lastActivityMs, setLastActivityMs] = useState<number>(() => Date.now());
+  const lastActivityMsRef = useRef<number>(Date.now());
+  const idleWarningShownRef = useRef<boolean>(false);
   const [idleWarningSecondsLeft, setIdleWarningSecondsLeft] = useState<
     number | null
   >(null);
+  idleWarningShownRef.current = idleWarningSecondsLeft !== null;
 
   const cognitoConfig: CognitoAuthConfig | null = useMemo(
     () =>
@@ -473,9 +475,14 @@ export function AuthWorkspace({
       return;
     }
 
+    lastActivityMsRef.current = Date.now();
+
     const markActive = () => {
-      setLastActivityMs(Date.now());
-      setIdleWarningSecondsLeft(null);
+      lastActivityMsRef.current = Date.now();
+      if (idleWarningShownRef.current) {
+        idleWarningShownRef.current = false;
+        setIdleWarningSecondsLeft(null);
+      }
     };
 
     const events = ["mousedown", "keydown", "scroll", "touchstart"] as const;
@@ -484,7 +491,7 @@ export function AuthWorkspace({
     );
 
     const interval = window.setInterval(() => {
-      const elapsed = Date.now() - lastActivityMs;
+      const elapsed = Date.now() - lastActivityMsRef.current;
       if (elapsed >= idleTimeoutMs) {
         void handleSignOut();
       } else if (elapsed >= idleWarningMs) {
@@ -493,7 +500,8 @@ export function AuthWorkspace({
           Math.ceil((idleTimeoutMs - elapsed) / 1000)
         );
         setIdleWarningSecondsLeft(remainingSec);
-      } else {
+      } else if (idleWarningShownRef.current) {
+        idleWarningShownRef.current = false;
         setIdleWarningSecondsLeft(null);
       }
     }, 1000);
@@ -502,13 +510,13 @@ export function AuthWorkspace({
       events.forEach((evt) => window.removeEventListener(evt, markActive));
       window.clearInterval(interval);
     };
-  }, [tokens, lastActivityMs, idleWarningMs, idleTimeoutMs, handleSignOut]);
+  }, [tokens, idleWarningMs, idleTimeoutMs, handleSignOut]);
 
   const completeAuthenticatedSession = async (nextTokens: AuthTokens) => {
     sessionEndedRef.current = false;
     saveStoredSession(nextTokens);
     setTokens(nextTokens);
-    setLastActivityMs(Date.now());
+    lastActivityMsRef.current = Date.now();
     setAuthError(null);
     setAuthNotice(null);
     if (runtimeConfig) {
@@ -926,7 +934,8 @@ export function AuthWorkspace({
       onSignOut={() => void handleSignOut()}
       idleWarningSecondsLeft={idleWarningSecondsLeft}
       onExtendSession={() => {
-        setLastActivityMs(Date.now());
+        lastActivityMsRef.current = Date.now();
+        idleWarningShownRef.current = false;
         setIdleWarningSecondsLeft(null);
       }}
     >

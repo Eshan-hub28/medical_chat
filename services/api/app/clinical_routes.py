@@ -29,6 +29,7 @@ from app.history_routes import get_history_store
 from app.history_store import (
     ChatHistoryStore,
     clean_and_check_patient_context,
+    filter_cited_citations,
     has_patient_context_marker,
     persist_completed_turn,
 )
@@ -311,6 +312,9 @@ def create_clinical_router() -> APIRouter:
                 latency_ms=response.latency_ms,
                 route_code="clinical_chat",
             )
+            cited_citations = filter_cited_citations(
+                response.citations, response.cited_chunk_ids
+            )
             history_saved = persist_completed_turn(
                 history_store,
                 sub=verified_profile.sub,
@@ -318,7 +322,7 @@ def create_clinical_router() -> APIRouter:
                 question_text=effective_payload.query,
                 answer_text=response.answer,
                 specialty=effective_payload.specialty or "General / Internal Medicine",
-                citations=response.citations,
+                citations=cited_citations,
                 cited_chunk_ids=response.cited_chunk_ids,
                 honesty_flag_codes=flag_types,
                 red_flag_category=(
@@ -331,7 +335,7 @@ def create_clinical_router() -> APIRouter:
             return ClinicalChatResponse(
                 answer=response.answer,
                 red_flag=response.red_flag,
-                citations=response.citations,
+                citations=cited_citations,
                 cited_chunk_ids=response.cited_chunk_ids,
                 retrieved_chunk_ids=response.retrieved_chunk_ids,
                 honesty_flags=response.honesty_flags,
@@ -421,6 +425,9 @@ def create_clinical_router() -> APIRouter:
                         latency_ms=int(data.get("latency_ms", 0)),
                         route_code="clinical_chat",
                     )
+                    cited_citations_meta = filter_cited_citations(
+                        citations_meta, cited_chunk_ids
+                    )
                     history_saved = persist_completed_turn(
                         history_store,
                         sub=verified_profile.sub,
@@ -428,7 +435,7 @@ def create_clinical_router() -> APIRouter:
                         question_text=effective_payload.query,
                         answer_text="".join(gated_tokens),
                         specialty=effective_payload.specialty or "General / Internal Medicine",
-                        citations=citations_meta,
+                        citations=cited_citations_meta,
                         cited_chunk_ids=cited_chunk_ids,
                         honesty_flag_codes=flag_types,
                         red_flag_category=red_flag_category,

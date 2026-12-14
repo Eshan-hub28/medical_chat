@@ -316,12 +316,20 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
           createdAt: turn.created_at,
           loadedFromHistory: true,
         });
+        const citedSet = Array.isArray(turn.cited_chunk_ids)
+          ? new Set(turn.cited_chunk_ids)
+          : null;
+        const turnCitations = (
+          citedSet
+            ? turn.citations.filter((c) => citedSet.has(c.chunk_id))
+            : turn.citations
+        ).map(toHistoryCitationMetadata);
         messages.push({
           id: `${turn.turn_id}-a`,
           role: "assistant",
           content: turn.answer_text,
           createdAt: turn.created_at,
-          citations: turn.citations.map(toHistoryCitationMetadata),
+          citations: turnCitations,
           honestyFlags: toHistoryFlags(turn.honesty_flag_codes),
           redFlag: turn.red_flag_category
             ? {

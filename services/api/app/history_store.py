@@ -845,6 +845,25 @@ def build_history_store(settings: Settings) -> ChatHistoryStore:
     return SqliteChatHistoryStore(settings.local_auth_db_path)
 
 
+def filter_cited_citations(
+    citations: Sequence[Any], cited_chunk_ids: Sequence[str]
+) -> list[Any]:
+    """Return only citation items whose chunk_id was actually cited."""
+    cited_set = {str(cid) for cid in cited_chunk_ids if str(cid)}
+    if not cited_set:
+        return []
+    filtered: list[Any] = []
+    for raw in citations:
+        cid = (
+            raw.get("chunk_id")
+            if isinstance(raw, dict)
+            else getattr(raw, "chunk_id", None)
+        )
+        if cid is not None and str(cid) in cited_set:
+            filtered.append(raw)
+    return filtered
+
+
 def persist_completed_turn(
     store: ChatHistoryStore | None,
     *,
@@ -864,6 +883,7 @@ def persist_completed_turn(
     """Best-effort persistence for one completed gated Q&A turn (never breaks answer)."""
     if store is None:
         return False
+    cited_only = filter_cited_citations(citations, cited_chunk_ids)
     try:
         store.save_turn(
             sub=sub,
@@ -871,7 +891,7 @@ def persist_completed_turn(
             question_text=question_text,
             answer_text=answer_text,
             specialty=specialty,
-            citations=citations,
+            citations=cited_only,
             cited_chunk_ids=cited_chunk_ids,
             honesty_flag_codes=honesty_flag_codes,
             red_flag_category=red_flag_category,

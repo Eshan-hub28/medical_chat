@@ -1045,3 +1045,57 @@ def test_dynamo_expressions_use_attribute_name_placeholders_and_avoid_reserved_w
                 assert token in _DYNAMODB_EXPRESSION_KEYWORDS, (
                     f"{op}.{key} contains raw attribute identifier {token!r}: {expr}"
                 )
+
+
+def test_history_persist_completed_turn_filters_to_cited_chunk_ids_only(
+    tmp_path: Path,
+) -> None:
+    from app.history_store import persist_completed_turn
+
+    repo, hist, api_app, _stream_app, current = _build_apps(tmp_path)
+    current["doc"] = _seed_doctor(repo, "doc-filter-cites", "VERIFIED")
+    client = TestClient(api_app)
+    conv_id = str(uuid4())
+
+    raw_cites = [
+        {"chunk_id": "c1", "title": "Cited Source", "source_org": "openFDA"},
+        {"chunk_id": "c2", "title": "Uncited Source", "source_org": "DailyMed"},
+    ]
+    saved = persist_completed_turn(
+        hist,
+        sub="doc-filter-cites",
+        conv_id=conv_id,
+        question_text="Q1",
+        answer_text="Answer [c1].",
+        specialty="General / Internal Medicine",
+        citations=raw_cites,
+        cited_chunk_ids=["c1"],
+        honesty_flag_codes=[],
+        red_flag_category=None,
+        index_version="pgvector-v1",
+        truncated=False,
+        fallback_used=False,
+    )
+    assert saved is True
+
+    conv_empty = str(uuid4())
+    persist_completed_turn(
+        hist,
+        sub="doc-filter-cites",
+        conv_id=conv_empty,
+        question_text="Q2",
+        answer_text="Answer without citations.",
+        specialty="General / Internal Medicine",
+        citations=raw_cites,
+        cited_chunk_ids=[],
+        honesty_flag_codes=[],
+        red_flag_category=None,
+        index_version="pgvector-v1",
+        truncated=False,
+        fallback_used=False,
+    )
+
+    detail1 = client.get(f"/history/{conv_id}").json()
+    assert [c["chunk_id"] for c in detail1["turns"][0]["citations"]] == ["c1"]
+    detail2 = client.get(f"/history/{conv_empty}").json()
+    assert detail2["turns"][0]["citations"] == []

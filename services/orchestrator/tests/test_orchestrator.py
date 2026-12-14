@@ -1415,3 +1415,70 @@ def test_h5_me_and_filler_characters_stripped_before_number_check(sentence: str)
     assert gated_stream == REMOVED_UNCITED_DOSE_TEXT
     assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
     assert [f.flag_type for f in flags_stream] == ["uncited_dose_removed"]
+
+
+def test_c1_citations_subset_and_gate_uses_full_retrieved() -> None:
+    class _PartialCiteBedrock(_FakeBedrockClient):
+        def __init__(self, answer: str, deltas: list[str]) -> None:
+            super().__init__()
+            self._answer = answer
+            self._deltas = deltas
+
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" in kwargs:
+                return {
+                    "output": {"message": {"content": [{"text": self._answer}]}},
+                }
+            return super().converse(**kwargs)
+
+        def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "stream": [{"contentBlockDelta": {"delta": {"text": d}}} for d in self._deltas]
+            }
+
+    c1 = _chunk("c1", source_org="openFDA", region="USA")
+    c2 = _chunk("c2", source_org="DailyMed", region="USA")
+    retriever = HybridRetriever(candidate_fetcher=lambda _q, _limit: ([c1, c2], "idx-c1"))
+
+    # Case 1: only c2 is cited; c1 is retrieved but uncited; gate must accept c2
+    bedrock_c2 = _PartialCiteBedrock(
+        "Give 500 mg twice daily [c2].",
+        ["Give 500 mg ", "twice daily [c2]."],
+    )
+    orch = ClinicalOrchestrator(
+        retriever=retriever, bedrock_client=bedrock_c2, enable_diagnosis_cds=False
+    )
+
+    json_resp = orch.run(OrchestratorRequest(query="Metformin dose?"))
+    assert [c.chunk_id for c in json_resp.citations] == ["c2"]
+    assert json_resp.cited_chunk_ids == ["c2"]
+    assert json_resp.retrieved_chunk_ids == ["c1", "c2"]
+
+    events = list(orch.stream_chat(OrchestratorRequest(query="Metformin dose?")))
+    cite_events = [e["data"] for e in events if e["event"] == "citations"]
+    done_event = [e["data"] for e in events if e["event"] == "done"][0]
+    assert len(cite_events) == 1
+    assert [c["chunk_id"] for c in cite_events[0]] == ["c2"]
+    assert done_event["cited_chunk_ids"] == ["c2"]
+    assert done_event["retrieved_chunk_ids"] == ["c1", "c2"]
+
+    # Case 2: zero cited chunks (only an uncited numeric sentence removed by gate + general text)
+    bedrock_none = _PartialCiteBedrock(
+        "Metformin is a first-line therapy.\nStart at 500 mg daily.",
+        ["Metformin is a first-line therapy.\n", "Start at 500 mg daily."],
+    )
+    orch_none = ClinicalOrchestrator(
+        retriever=retriever, bedrock_client=bedrock_none, enable_diagnosis_cds=False
+    )
+
+    json_none = orch_none.run(OrchestratorRequest(query="Metformin note?"))
+    assert json_none.citations == []
+    assert json_none.cited_chunk_ids == []
+    assert json_none.retrieved_chunk_ids == ["c1", "c2"]
+
+    events_none = list(orch_none.stream_chat(OrchestratorRequest(query="Metformin note?")))
+    cite_events_none = [e["data"] for e in events_none if e["event"] == "citations"]
+    done_none = [e["data"] for e in events_none if e["event"] == "done"][0]
+    assert cite_events_none == [[]]
+    assert done_none["cited_chunk_ids"] == []
+    assert done_none["retrieved_chunk_ids"] == ["c1", "c2"]

@@ -33,6 +33,7 @@ export interface StreamCallbacks {
     fallback_used: boolean;
     latency_ms: number;
     truncated?: boolean;
+    cited_chunk_ids?: string[];
     conv_id?: string | null;
     history_saved?: boolean;
   }) => void;
@@ -383,6 +384,9 @@ function dispatchSseBlock(block: string, cb: StreamCallbacks): void {
         fallback_used: Boolean(data?.fallback_used),
         latency_ms: Number(data?.latency_ms ?? 0),
         truncated: Boolean(data?.truncated),
+        cited_chunk_ids: Array.isArray(data?.cited_chunk_ids)
+          ? data.cited_chunk_ids.map((x: unknown) => String(x))
+          : undefined,
         conv_id: typeof data?.conv_id === "string" ? data.conv_id : undefined,
         history_saved:
           typeof data?.history_saved === "boolean" ? data.history_saved : undefined,
@@ -413,6 +417,9 @@ function applyJsonResponse(
     fallback_used: Boolean(res.fallback_used),
     latency_ms: Number(res.latency_ms ?? 0),
     truncated: false,
+    cited_chunk_ids: Array.isArray(res.cited_chunk_ids)
+      ? res.cited_chunk_ids.map((x) => String(x))
+      : undefined,
     conv_id: res.conv_id,
     history_saved: res.history_saved,
   });

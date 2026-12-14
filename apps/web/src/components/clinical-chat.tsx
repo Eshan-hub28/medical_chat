@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import {
   AlertTriangle,
@@ -68,7 +68,11 @@ function resolveCitationTarget(
   );
 }
 
-function linkifyCitations(text: string, citations?: CitationMetadata[]): string {
+function linkifyCitations(
+  text: string,
+  citations?: CitationMetadata[],
+  isStreaming = false
+): string {
   const knownIds = new Set((citations ?? []).map((c) => c.chunk_id));
   return text.replace(
     /\[([A-Za-z0-9_.:-]+(?:\s*[,;]\s*[A-Za-z0-9_.:-]+)*)\](?!\()/g,
@@ -86,7 +90,7 @@ function linkifyCitations(text: string, citations?: CitationMetadata[]): string 
         const isValid =
           knownIds.size > 0
             ? knownIds.has(normalized)
-            : /^[A-Za-z0-9_.:-]{2,64}$/.test(normalized);
+            : isStreaming && /^[A-Za-z0-9_.:-]{2,64}$/.test(normalized);
         if (!isValid) {
           return full;
         }
@@ -115,12 +119,103 @@ function childrenToText(children: React.ReactNode): string {
 const REMOVED_NOTICE_PATTERN =
   /(\[Removed: (?:numeric|dose) statement without a cited source\])(?!\()/g;
 
-function formatClinicalMarkdown(text: string, citations?: CitationMetadata[]): string {
-  return linkifyCitations(text, citations).replace(
+function clinicalUrlTransform(url: string): string {
+  return url.startsWith("#cite-") || url === "#removed-uncited"
+    ? url
+    : defaultUrlTransform(url);
+}
+
+function formatClinicalMarkdown(
+  text: string,
+  citations?: CitationMetadata[],
+  isStreaming = false
+): string {
+  return linkifyCitations(text, citations, isStreaming).replace(
     REMOVED_NOTICE_PATTERN,
     (_full, label: string) => `[${label}](#removed-uncited)`
   );
 }
+
+type MarkdownComponents = NonNullable<
+  React.ComponentProps<typeof Markdown>["components"]
+>;
+
+const AnswerMarkdown = memo(function AnswerMarkdown({
+  msg,
+  pairedQuestion,
+}: {
+  msg: ChatMessage;
+  pairedQuestion?: string;
+}) {
+  const selectCitation = useClinicalStore((s) => s.selectCitation);
+
+  const markdownComponents = useMemo<MarkdownComponents>(
+    () => ({
+      a: ({ href, children }) => {
+        if (href === "#removed-uncited") {
+          const label = childrenToText(children);
+          if (!REMOVED_LABELS.has(label)) {
+            return <>{children}</>;
+          }
+          return (
+            <span
+              data-testid="uncited-removed-badge"
+              className="mx-0.5 inline-flex items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-950"
+            >
+              {children}
+            </span>
+          );
+        }
+        if (href?.startsWith("#cite-")) {
+          const rawId = decodeURIComponent(href.slice(6));
+          const matched = resolveCitationTarget(rawId, msg.citations);
+          const targetId = matched?.chunk_id ?? rawId;
+          return (
+            <button
+              type="button"
+              onClick={() =>
+                selectCitation(targetId, msg.citations, msg.id, pairedQuestion)
+              }
+              aria-label={`Inspect citation ${targetId}`}
+              className="mx-0.5 inline-flex items-center rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              {matched
+                ? `[${matched.source_org}: ${matched.chunk_id}]`
+                : `[${children}]`}
+            </button>
+          );
+        }
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-primary underline"
+          >
+            {children}
+          </a>
+        );
+      },
+    }),
+    [msg.id, msg.citations, pairedQuestion, selectCitation]
+  );
+
+  const formattedMarkdown = useMemo(
+    () =>
+      formatClinicalMarkdown(
+        msg.content,
+        msg.citations,
+        Boolean(msg.isStreaming)
+      ),
+    [msg.content, msg.citations, msg.isStreaming]
+  );
+
+  return (
+    <Markdown urlTransform={clinicalUrlTransform} components={markdownComponents}>
+      {formattedMarkdown}
+    </Markdown>
+  );
+});
 function honestyBadgeLabel(flagType: HonestyFlagType): string {
   switch (flagType) {
     case "unsupported_claim":
@@ -190,10 +285,10 @@ export function ClinicalChat({
   const focusAnswerCitations = useClinicalStore((s) => s.focusAnswerCitations);
   const truncateAfterMessage = useClinicalStore((s) => s.truncateAfterMessage);
   const setMessageFeedback = useClinicalStore((s) => s.setMessageFeedback);
-  const selectCitation = useClinicalStore((s) => s.selectCitation);
 
-  const activeConversation =
-    conversations.find((c) => c.id === activeConversationId) ?? conversations[0];
+  const activeConversation = activeConversationId
+    ? conversations.find((c) => c.id === activeConversationId)
+    : undefined;
 
   const sendPrompt = async (
     queryText: string,
@@ -295,15 +390,27 @@ export function ClinicalChat({
             }));
           },
           onDone: (meta) => {
+            if (Array.isArray(meta.cited_chunk_ids)) {
+              const citedSet = new Set(meta.cited_chunk_ids);
+              streamedCitations = streamedCitations.filter((c) =>
+                citedSet.has(c.chunk_id)
+              );
+            }
+            const finalCitations = streamedCitations;
             updateMessage(convId, assistantMsgId, (prev) => ({
               ...prev,
+              citations: Array.isArray(meta.cited_chunk_ids)
+                ? prev.citations?.filter((c) =>
+                    new Set(meta.cited_chunk_ids).has(c.chunk_id)
+                  )
+                : prev.citations,
               isStreaming: false,
               wakingElapsedSeconds: null,
               indexVersion: meta.index_version,
               fallbackUsed: meta.fallback_used,
               truncated: Boolean(meta.truncated),
             }));
-            focusAnswerCitations(convId, assistantMsgId, trimmed, streamedCitations);
+            focusAnswerCitations(convId, assistantMsgId, trimmed, finalCitations);
           },
         },
       });
@@ -507,75 +614,15 @@ export function ClinicalChat({
 
                   <div className="prose prose-sm max-w-none text-sm leading-relaxed text-foreground">
                     {msg.content ? (
-                      <Markdown
-                        urlTransform={(url) =>
-                          url.startsWith("#cite-") || url === "#removed-uncited"
-                            ? url
-                            : defaultUrlTransform(url)
+                      <AnswerMarkdown
+                        msg={msg}
+                        pairedQuestion={
+                          msgIdx > 0 &&
+                          activeConversation?.messages[msgIdx - 1]?.role === "user"
+                            ? activeConversation.messages[msgIdx - 1].content
+                            : undefined
                         }
-                        components={{
-                          a: ({ href, children }) => {
-                            if (href === "#removed-uncited") {
-                              const label = childrenToText(children);
-                              if (!REMOVED_LABELS.has(label)) {
-                                return <>{children}</>;
-                              }
-                              return (
-                                <span
-                                  data-testid="uncited-removed-badge"
-                                  className="mx-0.5 inline-flex items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-950"
-                                >
-                                  {children}
-                                </span>
-                              );
-                            }
-                            if (href?.startsWith("#cite-")) {
-                              const rawId = decodeURIComponent(href.slice(6));
-                              const matched = resolveCitationTarget(
-                                rawId,
-                                msg.citations
-                              );
-                              const targetId = matched?.chunk_id ?? rawId;
-                              const msgsList = activeConversation?.messages ?? [];
-                              const pairedQuestion =
-                                msgIdx > 0 && msgsList[msgIdx - 1]?.role === "user"
-                                  ? msgsList[msgIdx - 1].content
-                                  : undefined;
-                              return (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    selectCitation(
-                                      targetId,
-                                      msg.citations,
-                                      msg.id,
-                                      pairedQuestion
-                                    )
-                                  }
-                                  aria-label={`Inspect citation ${targetId}`}
-                                  className="mx-0.5 inline-flex items-center rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                                >
-                                  {matched
-                                    ? `[${matched.source_org}: ${matched.chunk_id}]`
-                                    : `[${children}]`}
-                                </button>
-                              );
-                            }
-                            return (
-                              <a
-                                href={href}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-primary underline"
-                              >
-                                {children}
-                              </a>
-                            );
-                          },
-                        }}
-                      >
-                        {formatClinicalMarkdown(msg.content, msg.citations)}
-                      </Markdown>
+                      />
                     ) : msg.isStreaming && msg.wakingElapsedSeconds != null ? (
                       <p className="text-xs font-medium text-amber-800">
                         Knowledge base is waking up... ({msg.wakingElapsedSeconds}s)

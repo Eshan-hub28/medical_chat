@@ -26,7 +26,12 @@ from app.auth import (
 from app.clinical_routes import build_default_orchestrator, prepare_clinical_request
 from app.config import Settings, get_settings
 from app.history_routes import get_history_store
-from app.history_store import ChatHistoryStore, build_history_store, persist_completed_turn
+from app.history_store import (
+    ChatHistoryStore,
+    build_history_store,
+    filter_cited_citations,
+    persist_completed_turn,
+)
 from app.models import DoctorProfile
 from app.repository import DoctorAuthRepository, build_repository
 
@@ -153,6 +158,9 @@ def create_stream_app(
                             if isinstance(f, dict) and f.get("flag_type")
                         ]
                         cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
+                        cited_citations_meta = filter_cited_citations(
+                            citations_meta, cited_chunk_ids
+                        )
                         index_version = str(data.get("index_version", "unknown"))
                         state.audited = True
                         safe_record_clinical_audit(
@@ -172,7 +180,7 @@ def create_stream_app(
                             question_text=effective_payload.query,
                             answer_text="".join(gated_tokens),
                             specialty=effective_payload.specialty or "General / Internal Medicine",
-                            citations=citations_meta,
+                            citations=cited_citations_meta,
                             cited_chunk_ids=cited_chunk_ids,
                             honesty_flag_codes=flag_types,
                             red_flag_category=red_flag_category,
