@@ -1,4 +1,4 @@
-﻿"""PostgreSQL pgvector + tsvector schema, upsert, and hybrid retrieval queries."""
+"""PostgreSQL pgvector + tsvector schema, upsert, and hybrid retrieval queries."""
 
 from __future__ import annotations
 
@@ -75,71 +75,6 @@ CREATE INDEX IF NOT EXISTS idx_chunks_source_org
 
 CREATE INDEX IF NOT EXISTS idx_chunks_content_hash
     ON chunks (content_hash);
-"""
-
-HYBRID_CANDIDATE_SQL = """
-WITH vec_candidates AS (
-    SELECT
-        chunk_id,
-        (1.0 - (embedding <=> %s::vector)) AS vector_score,
-        ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector ASC) AS vec_rank
-    FROM chunks
-    ORDER BY embedding <=> %s::vector ASC
-    LIMIT %s
-),
-bm25_candidates AS (
-    SELECT
-        chunk_id,
-        ts_rank_cd(search_tsv, websearch_to_tsquery('english', %s)) AS bm25_score,
-        ROW_NUMBER() OVER (
-            ORDER BY ts_rank_cd(search_tsv, websearch_to_tsquery('english', %s)) DESC
-        ) AS bm25_rank
-    FROM chunks
-    WHERE search_tsv @@ websearch_to_tsquery('english', %s)
-    ORDER BY bm25_score DESC
-    LIMIT %s
-),
-fused AS (
-    SELECT
-        COALESCE(v.chunk_id, b.chunk_id) AS chunk_id,
-        COALESCE(v.vector_score, 0.0) AS vector_score,
-        COALESCE(b.bm25_score, 0.0) AS bm25_score,
-        (
-            COALESCE(1.0 / (60.0 + v.vec_rank), 0.0)
-            + COALESCE(1.0 / (60.0 + b.bm25_rank), 0.0)
-        ) AS rrf_score
-    FROM vec_candidates v
-    FULL OUTER JOIN bm25_candidates b ON v.chunk_id = b.chunk_id
-)
-SELECT
-    c.chunk_id,
-    c.source_id,
-    c.source_org,
-    c.title,
-    c.specialty,
-    c.region,
-    c.year,
-    c.evidence_tier,
-    c.evidence_grade,
-    c.topic_key,
-    c.direction,
-    c.license,
-    c.commercial_use,
-    c.source_url,
-    c.parent_section,
-    c.section_type,
-    c.review_by_date::text,
-    c.needs_freshness_review,
-    c.is_expired,
-    c.index_version,
-    c.text,
-    f.vector_score,
-    f.bm25_score,
-    f.rrf_score
-FROM fused f
-JOIN chunks c ON c.chunk_id = f.chunk_id
-ORDER BY f.rrf_score DESC
-LIMIT %s;
 """
 
 
@@ -292,31 +227,3 @@ def upsert_sources_and_chunks(
 
     conn.commit()
     return len(sources), len(chunks)
-
-
-def query_hybrid_candidates(
-    conn: Any,
-    *,
-    query_text: str,
-    query_embedding: list[float],
-    candidate_limit: int = 25,
-) -> list[dict[str, Any]]:
-    """Retrieve top 20-25 hybrid pgvector + tsvector candidates using RRF."""
-    vec_literal = "[" + ",".join(f"{x:.8f}" for x in query_embedding) + "]"
-    with conn.cursor() as cur:
-        cur.execute(
-            HYBRID_CANDIDATE_SQL,
-            (
-                vec_literal,
-                vec_literal,
-                vec_literal,
-                candidate_limit,
-                query_text,
-                query_text,
-                query_text,
-                candidate_limit,
-                candidate_limit,
-            ),
-        )
-        cols = [desc.name for desc in cur.description]
-        return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]

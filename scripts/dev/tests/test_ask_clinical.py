@@ -140,16 +140,25 @@ def test_ask_clinical_exit_codes_and_expect_flag(monkeypatch: Any, capsys: Any) 
             raise err
 
     monkeypatch.setattr(ask_mod.boto3, "Session", _FakeSession)
+    monkeypatch.setattr(ask_mod.getpass, "getpass", lambda _prompt="": "wrong")
+    monkeypatch.setattr(ask_mod, "prompt_mfa_code", lambda: "123456")
+
+    # --password and --totp-secret flags must be rejected (removed in B6)
+    for forbidden_flag in ("--password", "--totp-secret"):
+        try:
+            ask_mod.main(
+                ["--question", "Metformin", "--email", "doc@hospital.in", forbidden_flag, "x"]
+            )
+            raise AssertionError(f"Expected SystemExit for {forbidden_flag}")
+        except SystemExit as exc:
+            assert exc.code == 2
+
     exit_login = ask_mod.main(
         [
             "--question",
             "Metformin dosing",
             "--email",
             "doc@hospital.in",
-            "--password",
-            "wrong",
-            "--mfa-code",
-            "123456",
         ]
     )
     assert exit_login == 2
@@ -168,8 +177,6 @@ def test_ask_clinical_exit_codes_and_expect_flag(monkeypatch: Any, capsys: Any) 
             "Metformin dosing",
             "--email",
             "doc@hospital.in",
-            "--password",
-            "pw",
         ]
     )
     assert exit_unexpected == 1
@@ -181,8 +188,6 @@ def test_ask_clinical_exit_codes_and_expect_flag(monkeypatch: Any, capsys: Any) 
             "Metformin dosing",
             "--email",
             "doc@hospital.in",
-            "--password",
-            "pw",
             "--expect",
             "403",
         ]
@@ -191,6 +196,46 @@ def test_ask_clinical_exit_codes_and_expect_flag(monkeypatch: Any, capsys: Any) 
     out = capsys.readouterr().out
     assert out.strip() == "HTTP 403: group_missing"
     assert "id-tok-secret" not in out
+
+
+def test_admin_verify_and_ask_clinical_sso_expired_and_flags_removed(
+    monkeypatch: Any, capsys: Any
+) -> None:
+    import admin_verify as admin_mod
+    from botocore.exceptions import UnauthorizedSSOTokenError
+
+    # Removed flags on admin_verify
+    for forbidden_flag in ("--password", "--totp-secret"):
+        try:
+            admin_mod.main(["--email", "admin@h.in", forbidden_flag, "x", "list-pending"])
+            raise AssertionError(f"Expected SystemExit for {forbidden_flag}")
+        except SystemExit as exc:
+            assert exc.code == 2
+
+    class _SsoExpiredSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def client(self, _name: str) -> Any:
+            raise UnauthorizedSSOTokenError()
+
+    monkeypatch.setattr(admin_mod.boto3, "Session", _SsoExpiredSession)
+    monkeypatch.setattr(admin_mod.getpass, "getpass", lambda _prompt="": "pw")
+    rc_admin = admin_mod.main(["--email", "admin@h.in", "list-pending"])
+    assert rc_admin == 2
+    assert (
+        capsys.readouterr().out.strip()
+        == "AWS SSO session expired. Run: aws sso login --profile chat-dev"
+    )
+
+    monkeypatch.setattr(ask_mod.boto3, "Session", _SsoExpiredSession)
+    monkeypatch.setattr(ask_mod.getpass, "getpass", lambda _prompt="": "pw")
+    rc_ask = ask_mod.main(["--question", "Metformin?", "--email", "doc@h.in"])
+    assert rc_ask == 2
+    assert (
+        capsys.readouterr().out.strip()
+        == "AWS SSO session expired. Run: aws sso login --profile chat-dev"
+    )
 
 
 def test_cognito_login_error_on_challenge_failure() -> None:

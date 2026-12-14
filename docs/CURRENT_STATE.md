@@ -25,7 +25,7 @@
 - Priority Specialties for Golden Eval Sets: General/Internal Medicine, Pediatrics, Diabetology/Cardiology (while allowing broad medical queries from indexed free/commercial-safe sources).
 - Starter Knowledge (`data/manifest.json`): `openFDA` (`allowed`, verify terms), `DailyMed` (`allowed`, verify ODbL), `PMC Open Access` (commercial-only `CC0`, `CC BY`, `CC BY-SA`, `CC BY-ND`), `ICMR PDFs` (`hold`), `WHO IRIS PDFs` (`hold`).
 
-## 4. Lessons from Pre-Build Prototype (`evals/throwaway_prototype.py`) That MUST Be Fixed
+## 4. Phase 1 Ingestion & Retrieval Baseline Lessons
 1. Strip Table of Contents / front-matter pages and chunk by heading/section + structured dosing table rows.
 2. Retrieve top 20-25 hybrid candidates with source-slot diversity (do not let national guidelines crowd out drug contraindications) + rerank to 5-8 passages (evidence-tier reorder only, never drop citations).
 3. Enforce `year` & `review_by_date` freshness flags (e.g., flag 2018 ICMR diabetes guideline for update verification) and deterministic Python tools (`services/tools`) for all math/dosing (FR-36).

@@ -56,7 +56,7 @@ _PATIENT_CONTEXT_PREFIX_RE = re.compile(
 _PATIENT_CONTEXT_DETECT_RE = re.compile(
     r"<\s*/?\s*patient[\s_\-]*context"
     r"|patient[\s_\-]*context\s*[\]:=;>\-\u2013\u2014]"
-    r"|(?:[*_]*\[\s*[^\[\]:\n]*\b(?:pt|patient|context|details)\b[^\[\]:\n]*:)",
+    r"|(?:[*_]*\[\s*[^\[\]:\n]*(?:\bpt\b|patient|context|details)[^\[\]:\n]*:)",
     re.IGNORECASE,
 )
 
@@ -76,18 +76,22 @@ def strip_patient_context(question_text: str) -> str:
 
 
 def has_patient_context_marker(text: str) -> bool:
-    """Detect patient-context markers after G3 normalization (G6)."""
+    """Detect patient-context markers after G3/H5 normalization (B3)."""
     normalized = normalize_safety_text(text or "")
     return bool(_PATIENT_CONTEXT_DETECT_RE.search(normalized))
 
 
 def clean_and_check_patient_context(text: str) -> str | None:
-    """Strip legacy prefix, G3-normalize, and return None if patient context persists (G6)."""
-    stripped = strip_patient_context(text)
-    cleaned = normalize_safety_text(stripped).strip()
-    if _PATIENT_CONTEXT_DETECT_RE.search(cleaned):
+    """Normalize raw text and refuse with None if any patient-context marker is present (D-044)."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    normalized = normalize_safety_text(raw).strip()
+    if not normalized:
+        return ""
+    if _PATIENT_CONTEXT_DETECT_RE.search(normalized):
         return None
-    return cleaned
+    return raw
 
 
 def derive_conversation_title(question_text: str) -> str:

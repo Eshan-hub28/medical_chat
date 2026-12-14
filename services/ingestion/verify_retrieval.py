@@ -1,17 +1,32 @@
-﻿"""Hybrid retrieval sanity check: 20-25 candidates, diversity slots, and tier ordering."""
+"""Hybrid retrieval sanity check: 20-25 candidates, diversity slots, and tier ordering."""
 
 from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
+import sys
 from collections import defaultdict
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from ingestion.db import connect_pg, query_hybrid_candidates, resolve_database_url
+from ingestion.db import resolve_database_url
 from ingestion.embedder import BedrockTitanEmbedder, Embedder
 from ingestion.models import ChunkRecord
+
+_SERVICES_ROOT = Path(__file__).resolve().parents[1]
+if str(_SERVICES_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SERVICES_ROOT))
+
+from orchestrator.retrieval import (  # noqa: E402
+    RetrievalConfig,
+    build_backend,
+)
+from orchestrator.retrieval import (  # noqa: E402
+    search as retrieval_search,
+)
 
 _WORD_RE = re.compile(r"[a-z0-9]{2,}")
 
@@ -181,16 +196,14 @@ def main() -> None:
     embedder = BedrockTitanEmbedder(cache_path=Path(args.cache_path))
     q_vec = embedder.embed_one(args.query)
 
-    conn = connect_pg(resolve_database_url(args.database_url))
-    try:
-        candidates = query_hybrid_candidates(
-            conn,
-            query_text=args.query,
-            query_embedding=q_vec,
-            candidate_limit=args.candidate_limit,
-        )
-    finally:
-        conn.close()
+    cfg = RetrievalConfig.from_env(
+        backend="local",
+        database_url=resolve_database_url(args.database_url),
+        environment=os.getenv("ENVIRONMENT", "local"),
+    )
+    backend = build_backend(cfg, log_warning=False)
+    hits = retrieval_search(args.query, q_vec, args.candidate_limit, backend=backend)
+    candidates = [{**asdict(c), "bm25_score": c.keyword_score} for c in hits]
 
     results = diversify_and_order_results(
         candidates,

@@ -19,6 +19,7 @@ from app.auth import (
     get_repository,
     get_verified_profile,
     require_verified_doctor,
+    safe_record_clinical_audit,
     sanitize_validation_errors,
 )
 from app.config import Settings
@@ -82,7 +83,7 @@ def _format_sse(event: str, data: Any) -> str:
 
 
 def _kb_waking_response(exc: KnowledgeBaseWaking) -> JSONResponse:
-    retry_after = int(exc.retry_after_s)
+    retry_after = exc.retry_after_s
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={"error": "knowledge_base_waking", "retry_after_s": retry_after},
@@ -111,39 +112,44 @@ class ClinicalChatResponse(BaseModel):
 def prepare_clinical_request(
     payload: OrchestratorRequest,
     orchestrator: ClinicalOrchestrator,
+    *,
+    repo: DoctorAuthRepository | None = None,
+    sub: str | None = None,
+    route_code: str = "clinical_chat",
 ) -> OrchestratorRequest:
-    """Enforce D-041 entry rules before classification, retrieval, or persistence."""
+    """Enforce D-041/D-044 entry rules before classification, retrieval, or persistence."""
+
+    def _refuse(reason_code: str, error_payload: dict[str, Any]) -> ApiJsonError:
+        if repo is not None and sub:
+            safe_record_clinical_audit(
+                repo,
+                sub=sub,
+                event_type="CLINICAL_REQUEST_REFUSED",
+                reason_code=reason_code,
+                route_code=route_code,
+            )
+        return ApiJsonError(status.HTTP_422_UNPROCESSABLE_CONTENT, error_payload)
+
     if (
         payload.patient_context is not None
         and not payload.patient_context.is_empty()
         and not bool(getattr(orchestrator, "enable_diagnosis_cds", False))
     ):
-        raise ApiJsonError(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            {"error": "patient_context_disabled"},
-        )
+        raise _refuse("patient_context", {"error": "patient_context_disabled"})
 
     cleaned_query = clean_and_check_patient_context(payload.query)
     if cleaned_query is None:
-        raise ApiJsonError(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            {"error": "patient_context_in_query"},
-        )
+        raise _refuse("patient_context", {"error": "patient_context_in_query"})
     if not cleaned_query:
-        raise ApiJsonError(
-            status.HTTP_422_UNPROCESSABLE_CONTENT,
-            {"error": "empty_query"},
-        )
+        raise _refuse("validation", {"error": "empty_query"})
 
     cleaned_history: list[ChatTurn] = []
     for turn in payload.session_history:
         if turn.role == "user":
             cleaned_turn = clean_and_check_patient_context(turn.content)
             if cleaned_turn is None or not cleaned_turn:
-                raise ApiJsonError(
-                    status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    {"error": "patient_context_in_query"},
-                )
+                reason = "patient_context" if cleaned_turn is None else "validation"
+                raise _refuse(reason, {"error": "patient_context_in_query"})
             cleaned_history.append(turn.model_copy(update={"content": cleaned_turn}))
         elif has_patient_context_marker(turn.content):
             continue
@@ -216,6 +222,13 @@ def create_clinical_router() -> APIRouter:
                 {"error": "unknown_calculator"},
             ) from exc
         except ValidationError as exc:
+            safe_record_clinical_audit(
+                repo,
+                sub=verified_profile.sub,
+                event_type="CLINICAL_REQUEST_REFUSED",
+                reason_code="validation",
+                route_code="clinical_calculator_exec",
+            )
             spec = CALCULATOR_REGISTRY.get(calculator_id.strip().lower())
             allowed = frozenset(
                 {"body", *(spec.input_model.model_fields.keys() if spec else ())}
@@ -233,13 +246,15 @@ def create_clinical_router() -> APIRouter:
             ) from exc
 
         latency_ms = int((time.perf_counter() - started) * 1000)
-        repo.record_clinical_audit(
+        safe_record_clinical_audit(
+            repo,
             sub=verified_profile.sub,
             event_type="CALCULATOR_EXECUTION",
             index_version=f"calculator:{calculator_id}",
             cited_chunk_ids=[],
             honesty_flags=[],
             latency_ms=latency_ms,
+            route_code="clinical_calculator_exec",
         )
         return result
 
@@ -255,21 +270,36 @@ def create_clinical_router() -> APIRouter:
         history_store: Annotated[ChatHistoryStore, Depends(get_history_store)],
         orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> Any:
-        effective_payload = prepare_clinical_request(payload, orchestrator)
+        effective_payload = prepare_clinical_request(
+            payload,
+            orchestrator,
+            repo=repo,
+            sub=verified_profile.sub,
+            route_code="clinical_chat",
+        )
         conv_id = effective_payload.conv_id or str(uuid4())
         if not effective_payload.stream:
             try:
                 response = orchestrator.run(effective_payload)
             except KnowledgeBaseWaking as exc:
+                safe_record_clinical_audit(
+                    repo,
+                    sub=verified_profile.sub,
+                    event_type="CLINICAL_REQUEST_REFUSED",
+                    reason_code="db_waking",
+                    route_code="clinical_chat",
+                )
                 return _kb_waking_response(exc)
             flag_types = [f.flag_type for f in response.honesty_flags]
-            repo.record_clinical_audit(
+            safe_record_clinical_audit(
+                repo,
                 sub=verified_profile.sub,
                 event_type="CLINICAL_QUERY",
                 index_version=response.index_version,
                 cited_chunk_ids=response.cited_chunk_ids,
                 honesty_flags=flag_types,
                 latency_ms=response.latency_ms,
+                route_code="clinical_chat",
             )
             history_saved = persist_completed_turn(
                 history_store,
@@ -312,15 +342,25 @@ def create_clinical_router() -> APIRouter:
                 if item.get("event") in {"token", "citations", "honesty_flags", "done"}:
                     break
         except KnowledgeBaseWaking as exc:
+            safe_record_clinical_audit(
+                repo,
+                sub=verified_profile.sub,
+                event_type="CLINICAL_REQUEST_REFUSED",
+                reason_code="db_waking",
+                route_code="clinical_chat",
+            )
             return _kb_waking_response(exc)
 
         def _event_stream() -> Iterator[str]:
+            started_ms = time.perf_counter()
             gated_tokens: list[str] = []
             red_flag_category: str | None = None
             citations_meta: list[Any] = []
+            audited = False
+            abort_reason = "client_disconnect"
 
             def _handle(item: dict[str, Any]) -> str:
-                nonlocal red_flag_category, citations_meta
+                nonlocal red_flag_category, citations_meta, audited, abort_reason
                 event_name = item["event"]
                 data = item["data"]
                 if event_name == "red_flag" and isinstance(data, dict):
@@ -331,6 +371,12 @@ def create_clinical_router() -> APIRouter:
                         gated_tokens.append(chunk_text)
                 elif event_name == "citations" and isinstance(data, list):
                     citations_meta = data
+                elif event_name == "error" and isinstance(data, dict):
+                    abort_reason = (
+                        "timeout"
+                        if data.get("error") == "knowledge_base_waking"
+                        else "model_error"
+                    )
                 elif event_name == "done" and isinstance(data, dict):
                     flag_types = [
                         str(f.get("flag_type", ""))
@@ -339,14 +385,17 @@ def create_clinical_router() -> APIRouter:
                     ]
                     cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
                     index_version = str(data.get("index_version", "unknown"))
-                    repo.record_clinical_audit(
+                    safe_record_clinical_audit(
+                        repo,
                         sub=verified_profile.sub,
                         event_type="CLINICAL_QUERY",
                         index_version=index_version,
                         cited_chunk_ids=cited_chunk_ids,
                         honesty_flags=flag_types,
                         latency_ms=int(data.get("latency_ms", 0)),
+                        route_code="clinical_chat",
                     )
+                    audited = True
                     history_saved = persist_completed_turn(
                         history_store,
                         sub=verified_profile.sub,
@@ -365,10 +414,24 @@ def create_clinical_router() -> APIRouter:
                     data = {**data, "conv_id": conv_id, "history_saved": history_saved}
                 return _format_sse(event_name, data)
 
-            for item in buffered_events:
-                yield _handle(item)
-            for item in stream_iter:
-                yield _handle(item)
+            try:
+                for item in buffered_events:
+                    yield _handle(item)
+                for item in stream_iter:
+                    yield _handle(item)
+            except Exception:
+                abort_reason = "model_error"
+                raise
+            finally:
+                if not audited:
+                    safe_record_clinical_audit(
+                        repo,
+                        sub=verified_profile.sub,
+                        event_type="CLINICAL_STREAM_ABORTED",
+                        latency_ms=int((time.perf_counter() - started_ms) * 1000),
+                        reason_code=abort_reason,
+                        route_code="clinical_chat",
+                    )
 
         return StreamingResponse(
             _event_stream(),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -299,11 +300,26 @@ def test_clinical_chat_accepts_frontend_follow_up_payload_with_patient_context_a
         "stream": True,
     }
 
-    resp = client.post("/clinical/chat", json=frontend_payload)
+    clean_payload = {
+        "query": "Should metformin be held at eGFR 38?",
+        "specialty": "Diabetology & Cardiology",
+        "session_history": [
+            {"role": "user", "content": "Initial metformin renal dosing check"},
+            {"role": "assistant", "content": long_assistant_reply},
+        ],
+        "stream": True,
+    }
+
+    resp = client.post("/clinical/chat", json=clean_payload)
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/event-stream")
     events = _parse_sse_events(resp.text)
     assert events[-1][0] == "done"
+
+    # D-044 (B3): leading "[Patient context: ...]" on the same payload is refused with 422
+    resp_ctx = client.post("/clinical/chat", json=frontend_payload)
+    assert resp_ctx.status_code == 422
+    assert resp_ctx.json() == {"error": "patient_context_in_query"}
 
 
 def test_clinical_chat_returns_503_retry_after_20_when_knowledge_base_waking(
@@ -532,21 +548,27 @@ def test_d041_patient_context_disabled_by_default_and_prefix_stripped_all_three_
         assert r.status_code == 422
         assert r.json() == {"error": "patient_context_disabled"}
 
-    # 2. Leading "[Patient context: ...] " prefix with empty remaining query -> 422 on all 3 paths
+    # 2. Leading "[Patient context: ...] ..." is refused with 422 patient_context_in_query
+    #    on all 3 paths (D-044 B3); blank query still returns 422 empty_query.
     for client, stream_flag in (
         (api_client, False),
         (api_client, True),
         (stream_client, True),
     ):
         url = "/clinical/chat" if client is api_client else "/api/chat/stream"
-        r = client.post(
+        r_blank = client.post(url, json={"query": "   ", "stream": stream_flag})
+        assert r_blank.status_code == 422
+        assert r_blank.json() == {"error": "empty_query"}
+
+        r_prefix_only = client.post(
             url,
             json={"query": "[Patient context: Age 58y; Pregnant]   ", "stream": stream_flag},
         )
-        assert r.status_code == 422
-        assert r.json() == {"error": "empty_query"}
+        assert r_prefix_only.status_code == 422
+        assert r_prefix_only.json() == {"error": "patient_context_in_query"}
 
-    # 3. Leading "[Patient context: ...] Question" strips prefix BEFORE classify/retrieve/prompt
+    # 3. Leading "[Patient context: ...] Question" is ALSO refused (never stripped)
+    #    and never reaches classify, retrieve, or prompt.
     for idx, (client, stream_flag) in enumerate(
         [(api_client, False), (api_client, True), (stream_client, True)]
     ):
@@ -558,11 +580,12 @@ def test_d041_patient_context_disabled_by_default_and_prefix_stripped_all_three_
                 "stream": stream_flag,
             },
         )
-        assert r.status_code == 200
+        assert r.status_code == 422
+        assert r.json() == {"error": "patient_context_in_query"}
 
-    assert all("SecretAllergy99" not in q for q in classify_q)
-    assert all("SecretAllergy99" not in q for q in retrieve_q)
-    assert all("SecretAllergy99" not in p for p in answer_prompts)
+    assert classify_q == []
+    assert retrieve_q == []
+    assert answer_prompts == []
 
 
 def test_d041_strict_validation_handler_strips_input_and_ctx_on_both_apps(
@@ -1156,3 +1179,347 @@ def test_h2_and_h5_patient_context_delimiters_tags_fillers_and_assistant_drops(
             assert "warfarin" not in serialized
             assert "60y" not in serialized
             assert "Prior clean question" in serialized
+
+
+@pytest.mark.parametrize("cds_enabled", [False, True])
+def test_b3_d044_patient_context_refusal_and_benign_questions_all_three_paths(
+    tmp_path: Path, cds_enabled: bool
+) -> None:
+    api_client, stream_client, _, _, classify_q, retrieve_q, answer_prompts = _seed_d041_apps(
+        tmp_path, enable_diagnosis_cds=cds_enabled
+    )
+
+    must_422 = (
+        "[Patient context: 60y male eGFR 25] metformin dose?",
+        "Patient context: 60y male eGFR 25] metformin dose?",
+        "[Pt\u3164context: 60y] dose?",
+        "[patient details: 70kg] dose?",
+        "<patient_context>60y</patient_context> dose?",
+    )
+    for bad in must_422:
+        for payload in (
+            {"query": bad},
+            {
+                "query": "What is the target dose?",
+                "session_history": [{"role": "user", "content": bad}],
+            },
+        ):
+            for client, path, stream_val in (
+                (api_client, "/clinical/chat", False),
+                (api_client, "/clinical/chat", True),
+                (stream_client, "/api/chat/stream", True),
+            ):
+                r = client.post(path, json={**payload, "stream": stream_val})
+                assert r.status_code == 422, f"Expected 422 for {bad!r} (cds={cds_enabled})"
+                assert r.json() == {"error": "patient_context_in_query"}
+
+    assert classify_q == []
+    assert retrieve_q == []
+    assert answer_prompts == []
+
+    must_pass = (
+        "How does patient context change dosing?",
+        "What is the usual adult dose of metformin?",
+        "Explain context-sensitive half-time",
+        "What details matter in a drug history?",
+        "Is pt/INR monitoring needed with warfarin?",
+    )
+    for ok_q in must_pass:
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r_ok = client.post(path, json={"query": ok_q, "stream": stream_val})
+            assert r_ok.status_code == 200, f"Expected 200 for {ok_q!r} (cds={cds_enabled})"
+
+
+def test_b4_moto_audit_refused_aborted_conditional_put_and_failure_resilience(
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    import logging
+
+    import boto3
+    from moto import mock_aws
+    from orchestrator.models import OrchestratorRequest
+    from orchestrator.retrieval import KnowledgeBaseWaking
+
+    from app.history_store import SqliteChatHistoryStore
+    from app.repository import DynamoDoctorAuthRepository
+    from app.stream_main import create_stream_app
+
+    caplog.set_level(logging.WARNING)
+
+    with mock_aws():
+        ddb = boto3.resource("dynamodb", region_name="ap-south-1")
+        ddb.create_table(
+            TableName="docpedia-chat-dev-doctor-profiles",
+            KeySchema=[{"AttributeName": "sub", "KeyType": "HASH"}],
+            AttributeDefinitions=[{"AttributeName": "sub", "AttributeType": "S"}],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        ddb.create_table(
+            TableName="docpedia-chat-dev-auth-audit",
+            KeySchema=[
+                {"AttributeName": "sub", "KeyType": "HASH"},
+                {"AttributeName": "event_sk", "KeyType": "RANGE"},
+            ],
+            AttributeDefinitions=[
+                {"AttributeName": "sub", "AttributeType": "S"},
+                {"AttributeName": "event_sk", "AttributeType": "S"},
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+        repo = DynamoDoctorAuthRepository(
+            profiles_table_name="docpedia-chat-dev-doctor-profiles",
+            audit_table_name="docpedia-chat-dev-auth-audit",
+            region_name="ap-south-1",
+            ddb_resource=ddb,
+        )
+        repo.submit_verification(
+            sub="doc-pending",
+            email="p@h.in",
+            full_name="Dr. P",
+            nmc_registration_no="KMC-101",
+            state_medical_council="Karnataka Medical Council",
+            specialty="Medicine",
+        )
+        repo.submit_verification(
+            sub="doc-ok",
+            email="ok@h.in",
+            full_name="Dr. Ok",
+            nmc_registration_no="KMC-102",
+            state_medical_council="Karnataka Medical Council",
+            specialty="Medicine",
+        )
+        repo.apply_decision(
+            target_sub="doc-ok", reviewer_sub="admin-1", decision="VERIFIED", reason="ok"
+        )
+
+        hist = SqliteChatHistoryStore(str(tmp_path / "b4_hist.db"))
+        current_id: dict[str, DoctorIdentity] = {
+            "user": DoctorIdentity(sub="doc-pending", email="p@h.in", groups=["VerifiedDoctor"])
+        }
+
+        mode = {"behavior": "normal"}
+
+        class _B4Bedrock:
+            def converse(self, **kwargs: Any) -> dict[str, Any]:
+                if "system" not in kwargs:
+                    return {
+                        "output": {
+                            "message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}
+                        }
+                    }
+                return {"output": {"message": {"content": [{"text": "Safe answer [c1]."}]}}}
+
+            def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+                if mode["behavior"] == "model_error":
+                    def _boom_gen() -> Any:
+                        yield {"contentBlockDelta": {"delta": {"text": "First chunk."}}}
+                        raise RuntimeError("bedrock_boom")
+
+                    return {"stream": _boom_gen()}
+                return {"stream": [{"contentBlockDelta": {"delta": {"text": "Safe [c1]."}}}]}
+
+        def _fetch(_q: str, _limit: int) -> tuple[list[CitationMetadata], str]:
+            if mode["behavior"] == "db_waking":
+                raise KnowledgeBaseWaking()
+            return [
+                CitationMetadata(
+                    chunk_id="c1",
+                    source_id="s1",
+                    source_org="openFDA",
+                    title="Metformin",
+                    year=2024,
+                    evidence_tier=1,
+                    license="Public Domain",
+                    commercial_use=True,
+                    text="Metformin guidance.",
+                )
+            ], "v1"
+
+        class _AbortWakingOrch(ClinicalOrchestrator):
+            def stream_chat(self, request: Any, **_kwargs: Any) -> Any:
+                if mode["behavior"] == "unhandled_stream_error":
+                    yield {"event": "token", "data": {"text": "Partial"}}
+                    raise RuntimeError("unexpected_stream_crash")
+                yield from super().stream_chat(
+                    request,
+                    wait_for_waking=bool(_kwargs.get("wait_for_waking", False)),
+                    waking_max_wait_s=0.0,
+                    waking_interval_s=0.0,
+                    waking_sleep_fn=lambda _s: None,
+                    waking_clock_fn=lambda: 999.0,
+                )
+
+        orch = _AbortWakingOrch(
+            retriever=HybridRetriever(candidate_fetcher=_fetch),
+            bedrock_client=_B4Bedrock(),
+            enable_diagnosis_cds=False,
+        )
+
+        # Unauthenticated app (no override) -> 401 writes 0 rows
+        unauth_api = create_app(Settings(), repository=repo, orchestrator=orch, history_store=hist)
+        unauth_stream = create_stream_app(
+            Settings(), repository=repo, orchestrator=orch, history_store=hist
+        )
+        r_u1 = TestClient(unauth_api).post("/clinical/chat", json={"query": "Dose"})
+        assert r_u1.status_code == 401
+        r_u2 = TestClient(unauth_api).post("/clinical/chat", json={"bad": 1})
+        assert r_u2.status_code == 401
+        assert (
+            TestClient(unauth_stream)
+            .post("/api/chat/stream", json={"query": "Dose"})
+            .status_code
+            == 401
+        )
+        audit_tbl = ddb.Table("docpedia-chat-dev-auth-audit")
+        # 2 submit_verification + 1 apply_decision = 3 auth events; 0 new events from 401 calls
+        assert audit_tbl.scan()["Count"] == 3
+
+        api_app = create_app(Settings(), repository=repo, orchestrator=orch, history_store=hist)
+        stream_app = create_stream_app(
+            Settings(), repository=repo, orchestrator=orch, history_store=hist
+        )
+        api_app.dependency_overrides[get_current_doctor] = lambda: current_id["user"]
+        stream_app.dependency_overrides[get_current_doctor] = lambda: current_id["user"]
+        api_client = TestClient(api_app)
+        stream_client = TestClient(stream_app)
+
+        # 1. 403 not_verified (pending) -> CLINICAL_REQUEST_REFUSED(not_verified)
+        current_id["user"] = DoctorIdentity(
+            sub="doc-pending", email="p@h.in", groups=["VerifiedDoctor"]
+        )
+        assert api_client.get("/clinical/status").status_code == 403
+        assert stream_client.post("/api/chat/stream", json={"query": "Dose"}).status_code == 403
+        pending_clin = repo.list_clinical_audit_events("doc-pending")
+        assert [(e.event_type, e.reason_code, e.route_code) for e in pending_clin] == [
+            ("CLINICAL_REQUEST_REFUSED", "not_verified", "clinical_status"),
+            ("CLINICAL_REQUEST_REFUSED", "not_verified", "chat_stream"),
+        ]
+
+        # 2. 403 group_missing -> CLINICAL_REQUEST_REFUSED(group_missing)
+        current_id["user"] = DoctorIdentity(sub="doc-ok", email="ok@h.in", groups=[])
+        r_gm = api_client.post("/clinical/chat", json={"query": "Dose", "stream": False})
+        assert r_gm.status_code == 403
+
+        # 3. 422 patient_context, RequestValidationError, and calculator validation -> REFUSED
+        current_id["user"] = DoctorIdentity(
+            sub="doc-ok", email="ok@h.in", groups=["VerifiedDoctor"]
+        )
+        assert (
+            api_client.post(
+                "/clinical/chat",
+                json={"query": "[Patient context: 60y] Dose?", "stream": False},
+            ).status_code
+            == 422
+        )
+        assert (
+            stream_client.post(
+                "/api/chat/stream",
+                json={"query": "Dose", "unexpected_extra": "SECRET"},
+            ).status_code
+            == 422
+        )
+        assert (
+            api_client.post(
+                "/clinical/calculators/bmi",
+                json={"weight_kg": "bad", "height_cm": 170},
+            ).status_code
+            == 422
+        )
+
+        # 4. 503 db_waking on /clinical/chat -> CLINICAL_REQUEST_REFUSED(db_waking)
+        mode["behavior"] = "db_waking"
+        assert (
+            api_client.post("/clinical/chat", json={"query": "Dose", "stream": False}).status_code
+            == 503
+        )
+
+        # 5. Stream aborted due to waking timeout -> CLINICAL_STREAM_ABORTED(timeout)
+        r_wake = stream_client.post("/api/chat/stream", json={"query": "Dose"})
+        assert r_wake.status_code == 200
+        assert "knowledge_base_waking" in r_wake.text
+
+        # 6. Stream aborted due to unhandled exception -> CLINICAL_STREAM_ABORTED(model_error)
+        mode["behavior"] = "unhandled_stream_error"
+        with pytest.raises(RuntimeError, match="unexpected_stream_crash"):
+            stream_client.post("/api/chat/stream", json={"query": "Dose"})
+
+        # 7. Early client disconnect -> CLINICAL_STREAM_ABORTED(client_disconnect)
+        mode["behavior"] = "normal"
+        # Call stream route handler directly and close its iterator after first chunk
+        endpoint = next(
+            ctx.endpoint
+            for r in stream_app.routes
+            if hasattr(r, "effective_route_contexts")
+            for ctx in r.effective_route_contexts()
+            if ctx.path == "/api/chat/stream"
+        )
+        resp = endpoint(
+            payload=OrchestratorRequest(query="Dose", stream=True),
+            verified_profile=repo.get_profile("doc-ok"),
+            repo=repo,
+            history_store_dep=hist,
+            chat_orchestrator=orch,
+        )
+        async def _disconnect_early() -> None:
+            gen = resp.body_iterator
+            await gen.__anext__()
+            await gen.aclose()
+
+        asyncio.run(_disconnect_early())
+
+        # 8. Normal completed stream -> CLINICAL_QUERY
+        r_done = stream_client.post("/api/chat/stream", json={"query": "Dose"})
+        assert r_done.status_code == 200
+
+        ok_events = repo.list_clinical_audit_events("doc-ok")
+        summary = [(e.event_type, e.reason_code, e.route_code) for e in ok_events]
+        assert summary == [
+            ("CLINICAL_REQUEST_REFUSED", "group_missing", "clinical_chat"),
+            ("CLINICAL_REQUEST_REFUSED", "patient_context", "clinical_chat"),
+            ("CLINICAL_REQUEST_REFUSED", "validation", "chat_stream"),
+            ("CLINICAL_REQUEST_REFUSED", "validation", "clinical_calculator_exec"),
+            ("CLINICAL_REQUEST_REFUSED", "db_waking", "clinical_chat"),
+            ("CLINICAL_STREAM_ABORTED", "timeout", "chat_stream"),
+            ("CLINICAL_STREAM_ABORTED", "model_error", "chat_stream"),
+            ("CLINICAL_STREAM_ABORTED", "client_disconnect", "chat_stream"),
+            ("CLINICAL_QUERY", None, "chat_stream"),
+        ]
+        # Every event_sk is unique with a random suffix and stores NO query/secret text
+        assert len({e.event_sk for e in ok_events}) == len(ok_events)
+        assert all("#CLINICAL#" in e.event_sk for e in ok_events)
+        assert "SECRET" not in str(ok_events)
+        assert "[Patient context:" not in str(ok_events)
+
+        # 9. Conditional PutItem does not overwrite on key collision + logs audit_put_conflict
+        item_collision = {
+            "sub": "doc-ok",
+            "event_sk": "fixed-sk#1",
+            "event_type": "CLINICAL_QUERY",
+            "actor_sub": "doc-ok",
+            "index_version": "v1",
+            "cited_chunk_ids": [],
+            "honesty_flags": [],
+            "latency_ms": 1,
+            "created_at": "2026-12-14T00:00:00Z",
+        }
+        repo._put_audit_item(item_collision)
+        repo._put_audit_item({**item_collision, "index_version": "TAMPERED"})
+        assert "audit_put_conflict" in caplog.text
+        stored_fixed = [
+            it for it in audit_tbl.scan()["Items"] if it.get("event_sk") == "fixed-sk#1"
+        ]
+        assert len(stored_fixed) == 1 and stored_fixed[0]["index_version"] == "v1"
+
+        # 10. Audit write failure never changes HTTP/SSE response
+        def _boom_put(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("ddb_down")
+
+        repo._put_audit_item = _boom_put  # type: ignore[method-assign]
+        r_resilient = api_client.post("/clinical/chat", json={"query": "Dose", "stream": False})
+        assert r_resilient.status_code == 200
+        assert "clinical_audit_write_failed" in caplog.text

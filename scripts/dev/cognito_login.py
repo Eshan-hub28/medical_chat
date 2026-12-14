@@ -51,6 +51,44 @@ def compute_totp(secret_b32: str, *, timestamp: float | None = None, step_s: int
     return f"{code_int:06d}"
 
 
+def is_aws_auth_or_sso_error(exc: Exception) -> bool:
+    """Return True if exception indicates expired AWS SSO session or missing credentials."""
+    sso_names = {
+        "UnauthorizedSSOTokenError",
+        "TokenRetrievalError",
+        "SSOTokenLoadError",
+        "NoCredentialsError",
+    }
+    if type(exc).__name__ in sso_names:
+        return True
+    try:
+        from botocore.exceptions import (
+            NoCredentialsError,
+            SSOTokenLoadError,
+            TokenRetrievalError,
+            UnauthorizedSSOTokenError,
+        )
+
+        if isinstance(
+            exc,
+            (
+                UnauthorizedSSOTokenError,
+                TokenRetrievalError,
+                SSOTokenLoadError,
+                NoCredentialsError,
+            ),
+        ):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def format_sso_expired_message(profile: str = DEFAULT_PROFILE) -> str:
+    clean_profile = (profile or DEFAULT_PROFILE).strip() or DEFAULT_PROFILE
+    return f"AWS SSO session expired. Run: aws sso login --profile {clean_profile}"
+
+
 def resolve_dev_stack_outputs(
     cfn_client: Any,
     *,
@@ -75,11 +113,7 @@ def resolve_dev_stack_outputs(
     return str(api_url).rstrip("/"), str(client_id)
 
 
-def prompt_mfa_code(*, totp_secret: str | None = None, mfa_code: str | None = None) -> str:
-    if mfa_code and mfa_code.strip():
-        return mfa_code.strip()
-    if totp_secret and totp_secret.strip():
-        return compute_totp(totp_secret.strip())
+def prompt_mfa_code() -> str:
     return getpass.getpass("6-digit TOTP MFA code: ").strip()
 
 

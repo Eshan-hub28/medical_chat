@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
+from typing import Any
 
 import pymupdf
 import pytest
@@ -536,3 +537,58 @@ def test_cli_dry_run_commercial_blocks_hold_and_produces_quality_report(tmp_path
     assert summary.db_chunks_upserted == 0
     assert summary.quality_report.accepted_chunks > 0
     assert (tmp_path / "data" / "parsed" / "quality_report.json").exists()
+
+
+def test_ingestion_db_removed_legacy_sql_and_verify_uses_shared_retrieval(
+    monkeypatch: Any, capsys: Any
+) -> None:
+    import sys
+
+    from ingestion import db as ingestion_db
+    from ingestion import verify_retrieval
+
+    assert not hasattr(ingestion_db, "HYBRID_CANDIDATE_SQL")
+    assert not hasattr(ingestion_db, "query_hybrid_candidates")
+
+    from orchestrator.retrieval import Candidate
+
+    class _FakeEmbedder:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def embed_one(self, _text: str) -> list[float]:
+            return [0.1] * 512
+
+    class _FakeBackend:
+        def search(
+            self,
+            query_text: str,
+            _vec: Any,
+            _k: int,
+            *,
+            n_candidates: int | None = None,
+        ) -> list[Candidate]:
+            _ = n_candidates
+            assert "metformin" in query_text.lower()
+            return [
+                Candidate(
+                    chunk_id="c1",
+                    source_id="src-1",
+                    source_org="openFDA",
+                    title="Metformin",
+                    evidence_tier=2,
+                    year=2025,
+                    parent_section="Contraindications",
+                    text="Contraindicated below eGFR 30.",
+                    rrf_score=0.03,
+                    vector_score=0.8,
+                    keyword_score=0.5,
+                )
+            ]
+
+    monkeypatch.setattr(verify_retrieval, "BedrockTitanEmbedder", _FakeEmbedder)
+    monkeypatch.setattr(verify_retrieval, "build_backend", lambda _cfg, **_kw: _FakeBackend())
+    monkeypatch.setattr(sys, "argv", ["verify_retrieval.py", "--query", "metformin renal"])
+    verify_retrieval.main()
+    out = capsys.readouterr().out
+    assert "[c1] org=openFDA tier=2" in out

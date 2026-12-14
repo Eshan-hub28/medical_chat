@@ -24,7 +24,9 @@ from cognito_login import (
     DEFAULT_STACK_NAME,
     CognitoLoginError,
     extract_http_error_code,
+    format_sso_expired_message,
     http_json_request,
+    is_aws_auth_or_sso_error,
     prompt_mfa_code,
     resolve_dev_stack_outputs,
     sign_in_cognito,
@@ -127,9 +129,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--question", "-q", default=os.getenv("DOCPEDIA_QUESTION"))
     parser.add_argument("--specialty", default=os.getenv("DOCPEDIA_SPECIALTY"))
     parser.add_argument("--email", default=os.getenv("DOCPEDIA_EMAIL"))
-    parser.add_argument("--password", default=os.getenv("DOCPEDIA_PASSWORD"))
-    parser.add_argument("--totp-secret", default=os.getenv("DOCPEDIA_TOTP_SECRET"))
-    parser.add_argument("--mfa-code", default=os.getenv("DOCPEDIA_MFA_CODE"))
     parser.add_argument("--expect", type=int, default=None, help="Expected HTTP status code")
     parser.add_argument("--profile", default=DEFAULT_PROFILE)
     parser.add_argument("--region", default=DEFAULT_REGION)
@@ -141,30 +140,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     email = (args.email or "").strip()
     if not email:
         parser.error("--email (or DOCPEDIA_EMAIL) is required")
-    password = args.password or getpass.getpass("Cognito password: ")
+    password = getpass.getpass("Cognito password: ")
     if not password:
-        parser.error("--password (or DOCPEDIA_PASSWORD) is required")
-
-    session = boto3.Session(profile_name=args.profile, region_name=args.region)
-    cfn_client = session.client("cloudformation")
-    cognito_client = session.client("cognito-idp")
-
-    api_url, client_id = resolve_dev_stack_outputs(cfn_client, stack_name=args.stack_name)
+        print("LOGIN FAILED: MissingCredentials")
+        return 2
 
     try:
+        session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        cfn_client = session.client("cloudformation")
+        cognito_client = session.client("cognito-idp")
+        api_url, client_id = resolve_dev_stack_outputs(cfn_client, stack_name=args.stack_name)
         id_token = sign_in_cognito(
             cognito_client,
             client_id=client_id,
             email=email,
             password=password,
-            mfa_code_provider=lambda: prompt_mfa_code(
-                totp_secret=args.totp_secret,
-                mfa_code=args.mfa_code,
-            ),
+            mfa_code_provider=prompt_mfa_code,
         )
     except CognitoLoginError as exc:
         print(f"LOGIN FAILED: {exc.code}")
         return 2
+    except Exception as exc:
+        if is_aws_auth_or_sso_error(exc):
+            print(format_sso_expired_message(args.profile))
+            return 2
+        raise
 
     status_code, body_dict, err_code = ask_clinical(
         api_url=api_url,

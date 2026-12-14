@@ -577,7 +577,7 @@ def test_dynamo_chat_history_store_pagination_ttl_filter_and_batch_chunking() ->
 def test_history_strips_patient_context_from_question_and_title_on_stream_and_clinical_paths(
     tmp_path: Path,
 ) -> None:
-    repo, _hist, api_app, stream_app, current = _build_apps(tmp_path)
+    repo, hist, api_app, stream_app, current = _build_apps(tmp_path)
     doc = _seed_doctor(repo, "doc-ctx", "VERIFIED")
     current["doc"] = doc
     api_client = TestClient(api_app)
@@ -603,35 +603,51 @@ def test_history_strips_patient_context_from_question_and_title_on_stream_and_cl
     conv_json = str(uuid4())
     conv_clinical_sse = str(uuid4())
 
+    # D-044 (B3): all three HTTP chat routes now REFUSE requests containing patient-context prefixes
     assert (
         stream_client.post(
             "/api/chat/stream",
             json={"query": full_payload_query, "conv_id": conv_stream},
         ).status_code
-        == 200
+        == 422
     )
     assert (
         api_client.post(
             "/clinical/chat",
             json={"query": full_payload_query, "conv_id": conv_json, "stream": False},
         ).status_code
-        == 200
+        == 422
     )
     assert (
         api_client.post(
             "/clinical/chat",
             json={"query": full_payload_query, "conv_id": conv_clinical_sse, "stream": True},
         ).status_code
-        == 200
+        == 422
     )
 
-    for cid in (conv_stream, conv_json, conv_clinical_sse):
-        detail = api_client.get(f"/history/{cid}").json()
-        assert detail["conversation"]["title"] == typed_question
-        assert detail["turns"][0]["question_text"] == typed_question
-        serialized = str(detail)
-        for fragment in forbidden_fragments:
-            assert fragment not in serialized
+    # Defense-in-depth stripping remains active on history write paths (save_turn)
+    conv_defense = str(uuid4())
+    hist.save_turn(
+        sub=doc.sub,
+        conv_id=conv_defense,
+        question_text=full_payload_query,
+        answer_text="Metformin is contraindicated below eGFR 30 [c1].",
+        specialty="General / Internal Medicine",
+        citations=[],
+        cited_chunk_ids=["c1"],
+        honesty_flag_codes=[],
+        red_flag_category=None,
+        index_version="pgvector-v1",
+        truncated=False,
+        fallback_used=False,
+    )
+    detail = api_client.get(f"/history/{conv_defense}").json()
+    assert detail["conversation"]["title"] == typed_question
+    assert detail["turns"][0]["question_text"] == typed_question
+    serialized = str(detail)
+    for fragment in forbidden_fragments:
+        assert fragment not in serialized
 
     assert (
         strip_patient_context("<patient_context>Age 40</patient_context>\nWhat is the dose?")

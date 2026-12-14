@@ -742,7 +742,7 @@ def test_admin_matrix_verified_doctor_only_403(tmp_path: Path) -> None:
     )
 
 
-def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
+def _seed_admin_lifecycle(tmp_path: Path):
     from app.auth import CognitoGroupSync
 
     class _FakeCognitoClient:
@@ -799,9 +799,11 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     )
     current = {"user": admin_identity}
     app.dependency_overrides[get_current_doctor] = lambda: current["user"]
-    client = TestClient(app)
+    return TestClient(app), repo, fake_cog, current, admin_identity
 
-    # 1. Self-approval / self-decision forbidden (403)
+
+def test_admin_self_decision_forbidden_403(tmp_path: Path) -> None:
+    client, _, _, _, _ = _seed_admin_lifecycle(tmp_path)
     r_self = client.post(
         "/admin/doctors/admin-1/decision",
         json={"decision": "VERIFIED", "reason": "self"},
@@ -809,7 +811,9 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert r_self.status_code == 403
     assert r_self.json() == {"error": "self_decision_forbidden"}
 
-    # 2. Cannot REVOKE while still PENDING -> 409 invalid_transition
+
+def test_admin_cannot_revoke_pending_doctor_409(tmp_path: Path) -> None:
+    client, _, _, _, _ = _seed_admin_lifecycle(tmp_path)
     r_bad_rev = client.post(
         "/admin/doctors/target-1/decision",
         json={"decision": "REVOKE", "reason": "premature"},
@@ -817,10 +821,14 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert r_bad_rev.status_code == 409
     assert r_bad_rev.json() == {"error": "invalid_transition"}
 
-    # 3. GET /admin/doctors -> 200
+
+def test_admin_list_doctors_returns_200(tmp_path: Path) -> None:
+    client, _, _, _, _ = _seed_admin_lifecycle(tmp_path)
     assert client.get("/admin/doctors").status_code == 200
 
-    # 4. Group-add failure on approve -> keeps VERIFIED, logs group_sync_failed, 500
+
+def test_admin_approve_group_sync_failure_keeps_verified_and_audits_500(tmp_path: Path) -> None:
+    client, repo, fake_cog, _, _ = _seed_admin_lifecycle(tmp_path)
     fake_cog.fail_add = True
     r_fail_sync = client.post(
         "/admin/doctors/target-1/decision",
@@ -835,7 +843,17 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert audits[-1].state_medical_council is None
     assert audits[-1].reason is None
 
-    # 5. Approve twice is idempotent and repairs Cognito VerifiedDoctor group
+
+def test_admin_approve_idempotent_repairs_verified_doctor_group(tmp_path: Path) -> None:
+    client, _, fake_cog, _, _ = _seed_admin_lifecycle(tmp_path)
+    fake_cog.fail_add = True
+    assert (
+        client.post(
+            "/admin/doctors/target-1/decision",
+            json={"decision": "VERIFIED", "reason": "NMC checked"},
+        ).status_code
+        == 500
+    )
     fake_cog.fail_add = False
     r_repair = client.post(
         "/admin/doctors/target-1/decision",
@@ -845,7 +863,16 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert r_repair.json()["verification_status"] == "VERIFIED"
     assert ("ap-south-1_pool", "target-1", "VerifiedDoctor") in fake_cog.adds
 
-    # 6. /me/verification cannot overwrite a VERIFIED doctor back to PENDING -> 409 already_verified
+
+def test_verified_doctor_cannot_resubmit_verification_409(tmp_path: Path) -> None:
+    client, _, _, current, _ = _seed_admin_lifecycle(tmp_path)
+    assert (
+        client.post(
+            "/admin/doctors/target-1/decision",
+            json={"decision": "VERIFIED", "reason": "ok"},
+        ).status_code
+        == 200
+    )
     current["user"] = DoctorIdentity(sub="target-1", email="target@h.in", groups=["VerifiedDoctor"])
     r_resubmit = client.post(
         "/me/verification",
@@ -859,8 +886,16 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert r_resubmit.status_code == 409
     assert r_resubmit.json() == {"error": "already_verified"}
 
-    # 7. Admin REVOKE -> REJECTED + decision_reason "revoked: ..." + global sign-out
-    current["user"] = admin_identity
+
+def test_admin_revoke_sets_rejected_reason_removes_group_and_signs_out(tmp_path: Path) -> None:
+    client, _, fake_cog, _, _ = _seed_admin_lifecycle(tmp_path)
+    assert (
+        client.post(
+            "/admin/doctors/target-1/decision",
+            json={"decision": "VERIFIED", "reason": "ok"},
+        ).status_code
+        == 200
+    )
     r_revoke = client.post(
         "/admin/doctors/target-1/decision",
         json={"decision": "REVOKE", "reason": "nmc_suspended"},
@@ -872,7 +907,16 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert ("ap-south-1_pool", "target-1", "VerifiedDoctor") in fake_cog.removes
     assert ("ap-south-1_pool", "target-1") in fake_cog.sign_outs
 
-    # 8. Invalid transition: approving already REJECTED doctor -> 409 invalid_transition
+
+def test_admin_cannot_approve_already_rejected_doctor_409(tmp_path: Path) -> None:
+    client, _, _, _, _ = _seed_admin_lifecycle(tmp_path)
+    assert (
+        client.post(
+            "/admin/doctors/target-1/decision",
+            json={"decision": "REJECTED", "reason": "bad doc"},
+        ).status_code
+        == 200
+    )
     r_bad_approve = client.post(
         "/admin/doctors/target-1/decision",
         json={"decision": "VERIFIED", "reason": "retry"},
@@ -880,7 +924,23 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert r_bad_approve.status_code == 409
     assert r_bad_approve.json() == {"error": "invalid_transition"}
 
-    # 9. After REVOKE (REJECTED), doctor CAN resubmit /me/verification -> PENDING -> edit PENDING
+
+def test_revoked_doctor_can_resubmit_and_edit_pending_verification(tmp_path: Path) -> None:
+    client, _, _, current, _ = _seed_admin_lifecycle(tmp_path)
+    assert (
+        client.post(
+            "/admin/doctors/target-1/decision",
+            json={"decision": "VERIFIED", "reason": "ok"},
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/admin/doctors/target-1/decision",
+            json={"decision": "REVOKE", "reason": "nmc_suspended"},
+        ).status_code
+        == 200
+    )
     current["user"] = DoctorIdentity(sub="target-1", email="target@h.in", groups=[])
     r_reapply = client.post(
         "/me/verification",
@@ -905,6 +965,32 @@ def test_admin_matrix_platform_admin_200_and_lifecycle(tmp_path: Path) -> None:
     assert r_edit_pending.status_code == 200
     assert r_edit_pending.json()["verification_status"] == "PENDING"
     assert r_edit_pending.json()["nmc_registration_no"] == "KMC-1003"
+
+
+def test_b5_get_me_redacts_decision_reason_and_reviewed_by_while_admin_keeps_them(
+    tmp_path: Path,
+) -> None:
+    client, _, _, current, admin_identity = _seed_admin_lifecycle(tmp_path)
+    dec_resp = client.post(
+        "/admin/doctors/target-1/decision",
+        json={"decision": "REJECTED", "reason": "Internal QA note: mismatch on seal"},
+    )
+    assert dec_resp.status_code == 200
+    assert dec_resp.json()["decision_reason"] == "Internal QA note: mismatch on seal"
+    assert dec_resp.json()["reviewed_by"] == "admin-1"
+
+    admin_list = client.get("/admin/doctors").json()
+    target_row = next(item for item in admin_list if item["sub"] == "target-1")
+    assert target_row["decision_reason"] == "Internal QA note: mismatch on seal"
+    assert target_row["reviewed_by"] == "admin-1"
+
+    current["user"] = DoctorIdentity(sub="target-1", email="target@h.in", groups=[])
+    me_body = client.get("/me").json()
+    assert me_body["profile"]["verification_status"] == "REJECTED"
+    assert me_body["profile"]["decision_reason"] is None
+    assert me_body["profile"]["reviewed_by"] is None
+    assert "Internal QA note" not in str(me_body)
+    _ = admin_identity
 
 
 def test_dynamo_repository_conditional_writes_consistent_read_and_legacy_audit_read() -> None:

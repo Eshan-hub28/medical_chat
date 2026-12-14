@@ -353,9 +353,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--golden-set", type=Path, default=DEFAULT_GOLDEN_PATH)
     parser.add_argument("--cache-path", type=Path, default=DEFAULT_CACHE_PATH)
     parser.add_argument(
-        "--hybrid",
+        "--legacy",
         action="store_true",
-        help="Run unified hybrid retrieval comparison (require_prod=False) on 10 questions",
+        help="Run legacy websearch_to_tsquery parity comparison instead of unified retrieval",
     )
     args = parser.parse_args(argv)
 
@@ -372,37 +372,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     cluster_arn, secret_arn = resolve_aurora_targets(cfn_client, stack_name=args.stack_name)
 
-    if args.hybrid:
-        local_kw_ne, aurora_kw_ne, hybrid_id = compare_hybrid_local_and_aurora(
-            questions=questions,
-            embeddings_by_query=embeddings_by_query,
-            local_db_url=resolve_local_database_url(),
-            rds_client=rds_client,
-            cluster_arn=cluster_arn,
-            secret_arn=secret_arn,
-            database=args.database,
-            aws_region=args.region,
-        )
-        total = len(questions)
-        if (total - local_kw_ne) > 2 or (total - aurora_kw_ne) > 2 or hybrid_id != total:
+    if args.legacy:
+        import psycopg
+
+        db_url = resolve_local_database_url()
+        with psycopg.connect(db_url) as conn:
+            vec_pass, kw_pass, rt_ok = compare_local_and_aurora(
+                local_conn=conn,
+                rds_client=rds_client,
+                cluster_arn=cluster_arn,
+                secret_arn=secret_arn,
+                database=args.database,
+                questions=questions,
+                embeddings_by_query=embeddings_by_query,
+            )
+
+        if vec_pass != len(questions) or kw_pass != len(questions) or not rt_ok:
             return 1
         return 0
 
-    import psycopg
-
-    db_url = resolve_local_database_url()
-    with psycopg.connect(db_url) as conn:
-        vec_pass, kw_pass, rt_ok = compare_local_and_aurora(
-            local_conn=conn,
-            rds_client=rds_client,
-            cluster_arn=cluster_arn,
-            secret_arn=secret_arn,
-            database=args.database,
-            questions=questions,
-            embeddings_by_query=embeddings_by_query,
-        )
-
-    if vec_pass != len(questions) or kw_pass != len(questions) or not rt_ok:
+    local_kw_ne, aurora_kw_ne, hybrid_id = compare_hybrid_local_and_aurora(
+        questions=questions,
+        embeddings_by_query=embeddings_by_query,
+        local_db_url=resolve_local_database_url(),
+        rds_client=rds_client,
+        cluster_arn=cluster_arn,
+        secret_arn=secret_arn,
+        database=args.database,
+        aws_region=args.region,
+    )
+    total = len(questions)
+    if (total - local_kw_ne) > 2 or (total - aurora_kw_ne) > 2 or hybrid_id != total:
         return 1
     return 0
 

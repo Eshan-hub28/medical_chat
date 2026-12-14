@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 from uuid import uuid4
@@ -15,6 +17,17 @@ from app.models import (
     ClinicalAuditEvent,
     DoctorProfile,
     VerificationStatus,
+)
+
+logger = logging.getLogger(__name__)
+
+_CLINICAL_AUDIT_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "CLINICAL_QUERY",
+        "CALCULATOR_EXECUTION",
+        "CLINICAL_REQUEST_REFUSED",
+        "CLINICAL_STREAM_ABORTED",
+    }
 )
 
 
@@ -112,11 +125,18 @@ class DoctorAuthRepository(Protocol):
         self,
         *,
         sub: str,
-        event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"],
+        event_type: Literal[
+            "CLINICAL_QUERY",
+            "CALCULATOR_EXECUTION",
+            "CLINICAL_REQUEST_REFUSED",
+            "CLINICAL_STREAM_ABORTED",
+        ],
         index_version: str,
-        cited_chunk_ids: list[str],
-        honesty_flags: list[str],
+        cited_chunk_ids: Sequence[str],
+        honesty_flags: Sequence[str],
         latency_ms: int,
+        reason_code: str | None = None,
+        route_code: str | None = None,
     ) -> ClinicalAuditEvent: ...
 
     def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]: ...
@@ -196,11 +216,18 @@ class SqliteDoctorAuthRepository:
                     cited_chunk_ids_json TEXT NOT NULL,
                     honesty_flags_json TEXT NOT NULL,
                     latency_ms INTEGER NOT NULL,
+                    reason_code TEXT,
+                    route_code TEXT,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (sub, event_sk)
                 )
                 """
             )
+            for col_def in ("reason_code TEXT", "route_code TEXT"):
+                try:
+                    self._conn.execute(f"ALTER TABLE clinical_audit ADD COLUMN {col_def}")
+                except sqlite3.OperationalError:
+                    pass
 
     def get_profile(
         self, sub: str, *, consistent_read: bool = False
@@ -457,11 +484,18 @@ class SqliteDoctorAuthRepository:
         self,
         *,
         sub: str,
-        event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"],
+        event_type: Literal[
+            "CLINICAL_QUERY",
+            "CALCULATOR_EXECUTION",
+            "CLINICAL_REQUEST_REFUSED",
+            "CLINICAL_STREAM_ABORTED",
+        ],
         index_version: str,
-        cited_chunk_ids: list[str],
-        honesty_flags: list[str],
+        cited_chunk_ids: Sequence[str],
+        honesty_flags: Sequence[str],
         latency_ms: int,
+        reason_code: str | None = None,
+        route_code: str | None = None,
     ) -> ClinicalAuditEvent:
         now_iso = _iso(_utc_now())
         event = ClinicalAuditEvent(
@@ -473,28 +507,36 @@ class SqliteDoctorAuthRepository:
             cited_chunk_ids=list(cited_chunk_ids),
             honesty_flags=list(honesty_flags),
             latency_ms=int(latency_ms),
+            reason_code=reason_code,
+            route_code=route_code,
             created_at=now_iso,
         )
         with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO clinical_audit (
-                    sub, event_sk, event_type, actor_sub, index_version,
-                    cited_chunk_ids_json, honesty_flags_json, latency_ms, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    event.sub,
-                    event.event_sk,
-                    event.event_type,
-                    event.actor_sub,
-                    event.index_version,
-                    json.dumps(event.cited_chunk_ids),
-                    json.dumps(event.honesty_flags),
-                    event.latency_ms,
-                    event.created_at,
-                ),
-            )
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO clinical_audit (
+                        sub, event_sk, event_type, actor_sub, index_version,
+                        cited_chunk_ids_json, honesty_flags_json, latency_ms,
+                        reason_code, route_code, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event.sub,
+                        event.event_sk,
+                        event.event_type,
+                        event.actor_sub,
+                        event.index_version,
+                        json.dumps(event.cited_chunk_ids),
+                        json.dumps(event.honesty_flags),
+                        event.latency_ms,
+                        event.reason_code,
+                        event.route_code,
+                        event.created_at,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                logger.warning("audit_put_conflict")
         return event
 
     def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]:
@@ -515,6 +557,8 @@ class SqliteDoctorAuthRepository:
                     cited_chunk_ids=json.loads(d["cited_chunk_ids_json"]),
                     honesty_flags=json.loads(d["honesty_flags_json"]),
                     latency_ms=d["latency_ms"],
+                    reason_code=d.get("reason_code"),
+                    route_code=d.get("route_code"),
                     created_at=d["created_at"],
                 )
             )
@@ -839,18 +883,25 @@ class DynamoDoctorAuthRepository:
         return [
             _row_or_item_to_audit(item)
             for item in resp.get("Items", [])
-            if item.get("event_type") not in {"CLINICAL_QUERY", "CALCULATOR_EXECUTION"}
+            if item.get("event_type") not in _CLINICAL_AUDIT_EVENT_TYPES
         ]
 
     def record_clinical_audit(
         self,
         *,
         sub: str,
-        event_type: Literal["CLINICAL_QUERY", "CALCULATOR_EXECUTION"],
+        event_type: Literal[
+            "CLINICAL_QUERY",
+            "CALCULATOR_EXECUTION",
+            "CLINICAL_REQUEST_REFUSED",
+            "CLINICAL_STREAM_ABORTED",
+        ],
         index_version: str,
-        cited_chunk_ids: list[str],
-        honesty_flags: list[str],
+        cited_chunk_ids: Sequence[str],
+        honesty_flags: Sequence[str],
         latency_ms: int,
+        reason_code: str | None = None,
+        route_code: str | None = None,
     ) -> ClinicalAuditEvent:
         now_iso = _iso(_utc_now())
         event = ClinicalAuditEvent(
@@ -862,9 +913,12 @@ class DynamoDoctorAuthRepository:
             cited_chunk_ids=list(cited_chunk_ids),
             honesty_flags=list(honesty_flags),
             latency_ms=int(latency_ms),
+            reason_code=reason_code,
+            route_code=route_code,
             created_at=now_iso,
         )
-        self._audit_table.put_item(Item=event.model_dump())
+        item = event.model_dump(exclude_none=True)
+        self._put_audit_item(item)
         return event
 
     def list_clinical_audit_events(self, sub: str) -> list[ClinicalAuditEvent]:
@@ -876,7 +930,7 @@ class DynamoDoctorAuthRepository:
         return [
             ClinicalAuditEvent(**item)
             for item in resp.get("Items", [])
-            if item.get("event_type") in {"CLINICAL_QUERY", "CALCULATOR_EXECUTION"}
+            if item.get("event_type") in _CLINICAL_AUDIT_EVENT_TYPES
         ]
 
     def record_history_deleted_audit(
@@ -897,8 +951,8 @@ class DynamoDoctorAuthRepository:
             deleted_count=int(deleted_count),
             created_at=now_iso,
         )
-        self._audit_table.put_item(
-            Item={
+        self._put_audit_item(
+            {
                 "sub": event.sub,
                 "event_sk": event.event_sk,
                 "event_type": event.event_type,
@@ -909,6 +963,24 @@ class DynamoDoctorAuthRepository:
             }
         )
         return event
+
+    def _put_audit_item(self, item: dict[str, Any]) -> None:
+        try:
+            self._audit_table.put_item(
+                Item=item,
+                ConditionExpression=(
+                    "attribute_not_exists(#sub) AND attribute_not_exists(#event_sk)"
+                ),
+                ExpressionAttributeNames={
+                    "#sub": "sub",
+                    "#event_sk": "event_sk",
+                },
+            )
+        except Exception as exc:
+            if _is_conditional_check_failed(exc):
+                logger.warning("audit_put_conflict")
+                return
+            raise
 
     def _write_audit(self, event: AuthAuditEvent) -> None:
         item = {
@@ -921,7 +993,7 @@ class DynamoDoctorAuthRepository:
             "result": event.result,
             "created_at": event.created_at,
         }
-        self._audit_table.put_item(Item=item)
+        self._put_audit_item(item)
 
 
 def build_repository(settings: Settings) -> DoctorAuthRepository:

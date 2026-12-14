@@ -150,6 +150,9 @@ def create_app(
                 full_name=doctor.full_name or "",
                 verification_status="UNVERIFIED",
             )
+        else:
+            # Redact admin free-text decision_reason and reviewer identity from /me (B5).
+            profile = profile.model_copy(update={"decision_reason": None, "reviewed_by": None})
         return MeResponse(
             sub=doctor.sub,
             email=doctor.email,

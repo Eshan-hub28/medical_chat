@@ -535,3 +535,99 @@ def test_compare_hybrid_mode_summary_and_exit_gates(capsys: pytest.CaptureFixtur
     out = capsys.readouterr().out
     assert (l_kw, a_kw, h_id) == (9, 9, 10)
     assert "COMPARE2: keyword non-empty 9/10 local, 9/10 aurora; hybrid top-5 identical 10/10" in out
+
+
+def test_enable_pgvector_python_and_sso_expired(monkeypatch: Any) -> None:
+    from botocore.exceptions import NoCredentialsError, TokenRetrievalError
+    from enable_pgvector import enable_pgvector
+
+    seen_sql: list[str] = []
+    resuming_calls = [0]
+
+    class _FakeRds:
+        def execute_statement(self, **kwargs: Any) -> dict[str, Any]:
+            sql = kwargs["sql"]
+            if "CREATE EXTENSION" in sql and resuming_calls[0] == 0:
+                resuming_calls[0] += 1
+                raise RuntimeError("DatabaseResumingException: resuming")
+            seen_sql.append(sql)
+            if "SELECT extversion" in sql:
+                return {"records": [[{"stringValue": "0.8.1"}]]}
+            return {"records": []}
+
+    class _FakeSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def client(self, name: str) -> Any:
+            if name == "cloudformation":
+                return _FakeCfnClient()
+            return _FakeRds()
+
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    code, msg = enable_pgvector(session_factory=lambda **_k: _FakeSession())
+    assert code == 0
+    assert msg == "pgvector version: 0.8.1"
+    assert seen_sql == [
+        "CREATE EXTENSION IF NOT EXISTS vector;",
+        "SELECT extversion FROM pg_extension WHERE extname = 'vector';",
+    ]
+
+    for err in (
+        TokenRetrievalError(provider="sso", error_msg="expired"),
+        NoCredentialsError(),
+    ):
+        class _ErrSession:
+            def __init__(self, exc: Exception = err) -> None:
+                self._exc = exc
+
+            def client(self, _name: str) -> Any:
+                raise self._exc
+
+        sso_code, sso_msg = enable_pgvector(session_factory=lambda **_k: _ErrSession())
+        assert sso_code == 2
+        assert sso_msg == "AWS SSO session expired. Run: aws sso login --profile chat-dev"
+
+
+def test_compare_retrieval_cli_uses_hybrid_by_default_and_legacy_behind_flag(
+    monkeypatch: Any,
+) -> None:
+    import compare_retrieval as cr_mod
+
+    called: list[str] = []
+
+    class _FakeSession:
+        def client(self, _name: str) -> Any:
+            return object()
+
+    monkeypatch.setattr(cr_mod, "load_first_10_questions", lambda _p: [{"id": "q1", "query": "Q"}])
+    monkeypatch.setattr(cr_mod, "make_boto3_session", lambda **_k: _FakeSession())
+    monkeypatch.setattr(cr_mod, "get_or_create_query_embeddings", lambda **_k: {"Q": [0.1] * 512})
+    monkeypatch.setattr(cr_mod, "resolve_aurora_targets", lambda *_a, **_k: ("arn:c", "arn:s"))
+    monkeypatch.setattr(
+        cr_mod,
+        "compare_hybrid_local_and_aurora",
+        lambda **_k: (called.append("hybrid") or (1, 1, 1)),
+    )
+
+    assert cr_mod.main([]) == 0
+    assert called == ["hybrid"]
+
+    # Legacy mode only runs with --legacy
+    class _FakeConn:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    import psycopg
+
+    monkeypatch.setattr(psycopg, "connect", lambda _url: _FakeConn())
+    monkeypatch.setattr(
+        cr_mod,
+        "compare_local_and_aurora",
+        lambda **_k: (called.append("legacy") or (1, 1, True)),
+    )
+    assert cr_mod.main(["--legacy"]) == 0
+    assert called == ["hybrid", "legacy"]

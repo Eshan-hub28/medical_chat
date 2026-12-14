@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
@@ -18,6 +19,7 @@ from app.auth import (
     get_verified_profile,
     install_safe_validation_handler,
     require_verified_doctor,
+    safe_record_clinical_audit,
 )
 from app.clinical_routes import build_default_orchestrator, prepare_clinical_request
 from app.config import Settings, get_settings
@@ -99,63 +101,95 @@ def create_stream_app(
         history_store_dep: Annotated[ChatHistoryStore, Depends(get_history_store)],
         chat_orchestrator: Annotated[ClinicalOrchestrator, Depends(_get_orchestrator)],
     ) -> StreamingResponse:
-        effective_payload = prepare_clinical_request(payload, chat_orchestrator)
+        effective_payload = prepare_clinical_request(
+            payload,
+            chat_orchestrator,
+            repo=repo,
+            sub=verified_profile.sub,
+            route_code="chat_stream",
+        )
         conv_id = effective_payload.conv_id or str(uuid4())
 
         def _event_stream() -> Iterator[str]:
+            started_ms = time.perf_counter()
             gated_tokens: list[str] = []
             red_flag_category: str | None = None
             citations_meta: list[Any] = []
+            audited = False
+            abort_reason = "client_disconnect"
 
-            for item in chat_orchestrator.stream_chat(
-                effective_payload,
-                wait_for_waking=True,
-                waking_max_wait_s=60.0,
-                waking_interval_s=5.0,
-            ):
-                event_name = item["event"]
-                data = item["data"]
-                if event_name == "red_flag" and isinstance(data, dict):
-                    red_flag_category = data.get("category")
-                elif event_name == "token" and isinstance(data, dict):
-                    chunk_text = data.get("text")
-                    if isinstance(chunk_text, str):
-                        gated_tokens.append(chunk_text)
-                elif event_name == "citations" and isinstance(data, list):
-                    citations_meta = data
-                elif event_name == "done" and isinstance(data, dict):
-                    flag_types = [
-                        str(f.get("flag_type", ""))
-                        for f in data.get("honesty_flags", [])
-                        if isinstance(f, dict) and f.get("flag_type")
-                    ]
-                    cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
-                    index_version = str(data.get("index_version", "unknown"))
-                    repo.record_clinical_audit(
+            try:
+                for item in chat_orchestrator.stream_chat(
+                    effective_payload,
+                    wait_for_waking=True,
+                    waking_max_wait_s=60.0,
+                    waking_interval_s=5.0,
+                ):
+                    event_name = item["event"]
+                    data = item["data"]
+                    if event_name == "red_flag" and isinstance(data, dict):
+                        red_flag_category = data.get("category")
+                    elif event_name == "token" and isinstance(data, dict):
+                        chunk_text = data.get("text")
+                        if isinstance(chunk_text, str):
+                            gated_tokens.append(chunk_text)
+                    elif event_name == "citations" and isinstance(data, list):
+                        citations_meta = data
+                    elif event_name == "error" and isinstance(data, dict):
+                        abort_reason = (
+                            "timeout"
+                            if data.get("error") == "knowledge_base_waking"
+                            else "model_error"
+                        )
+                    elif event_name == "done" and isinstance(data, dict):
+                        flag_types = [
+                            str(f.get("flag_type", ""))
+                            for f in data.get("honesty_flags", [])
+                            if isinstance(f, dict) and f.get("flag_type")
+                        ]
+                        cited_chunk_ids = [str(cid) for cid in data.get("cited_chunk_ids", [])]
+                        index_version = str(data.get("index_version", "unknown"))
+                        safe_record_clinical_audit(
+                            repo,
+                            sub=verified_profile.sub,
+                            event_type="CLINICAL_QUERY",
+                            index_version=index_version,
+                            cited_chunk_ids=cited_chunk_ids,
+                            honesty_flags=flag_types,
+                            latency_ms=int(data.get("latency_ms", 0)),
+                            route_code="chat_stream",
+                        )
+                        audited = True
+                        history_saved = persist_completed_turn(
+                            history_store_dep,
+                            sub=verified_profile.sub,
+                            conv_id=conv_id,
+                            question_text=effective_payload.query,
+                            answer_text="".join(gated_tokens),
+                            specialty=effective_payload.specialty or "General / Internal Medicine",
+                            citations=citations_meta,
+                            cited_chunk_ids=cited_chunk_ids,
+                            honesty_flag_codes=flag_types,
+                            red_flag_category=red_flag_category,
+                            index_version=index_version,
+                            truncated=bool(data.get("truncated", False)),
+                            fallback_used=bool(data.get("fallback_used", False)),
+                        )
+                        data = {**data, "conv_id": conv_id, "history_saved": history_saved}
+                    yield f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
+            except Exception:
+                abort_reason = "model_error"
+                raise
+            finally:
+                if not audited:
+                    safe_record_clinical_audit(
+                        repo,
                         sub=verified_profile.sub,
-                        event_type="CLINICAL_QUERY",
-                        index_version=index_version,
-                        cited_chunk_ids=cited_chunk_ids,
-                        honesty_flags=flag_types,
-                        latency_ms=int(data.get("latency_ms", 0)),
+                        event_type="CLINICAL_STREAM_ABORTED",
+                        latency_ms=int((time.perf_counter() - started_ms) * 1000),
+                        reason_code=abort_reason,
+                        route_code="chat_stream",
                     )
-                    history_saved = persist_completed_turn(
-                        history_store_dep,
-                        sub=verified_profile.sub,
-                        conv_id=conv_id,
-                        question_text=effective_payload.query,
-                        answer_text="".join(gated_tokens),
-                        specialty=effective_payload.specialty or "General / Internal Medicine",
-                        citations=citations_meta,
-                        cited_chunk_ids=cited_chunk_ids,
-                        honesty_flag_codes=flag_types,
-                        red_flag_category=red_flag_category,
-                        index_version=index_version,
-                        truncated=bool(data.get("truncated", False)),
-                        fallback_used=bool(data.get("fallback_used", False)),
-                    )
-                    data = {**data, "conv_id": conv_id, "history_saved": history_saved}
-                yield f"event: {event_name}\ndata: {json.dumps(data)}\n\n"
 
         return StreamingResponse(
             _event_stream(),

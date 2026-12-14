@@ -247,9 +247,12 @@ def test_stream_app_reads_x_docpedia_id_token_ignores_auth_and_audits_cited_only
     assert done["retrieved_chunk_ids"] == ["c1", "c2"]
 
     audits = repo.list_clinical_audit_events("doc-verified")
-    assert len(audits) == 1
-    assert audits[0].cited_chunk_ids == ["c1"]
-    assert "uncited_dose_removed" in audits[0].honesty_flags
+    assert [(a.event_type, a.reason_code, a.route_code) for a in audits] == [
+        ("CLINICAL_REQUEST_REFUSED", "group_missing", "chat_stream"),
+        ("CLINICAL_QUERY", None, "chat_stream"),
+    ]
+    assert audits[1].cited_chunk_ids == ["c1"]
+    assert "uncited_dose_removed" in audits[1].honesty_flags
 
 
 def test_stream_app_waking_emits_status_and_error_without_hanging(tmp_path: Path) -> None:

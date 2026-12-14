@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -70,13 +71,102 @@ class ApiJsonError(Exception):
         self.payload = payload
 
 
+logger = logging.getLogger(__name__)
+
+
+def clinical_route_code(path: str) -> str | None:
+    """Map protected clinical paths to fixed non-PII audit route codes."""
+    if path == "/clinical/status":
+        return "clinical_status"
+    if path == "/clinical/chat":
+        return "clinical_chat"
+    if path == "/clinical/calculators":
+        return "clinical_calculators"
+    if path.startswith("/clinical/calculators/"):
+        return "clinical_calculator_exec"
+    if path == "/api/chat/stream":
+        return "chat_stream"
+    return None
+
+
+def safe_record_clinical_audit(
+    repo: DoctorAuthRepository | None,
+    *,
+    sub: str,
+    event_type: Literal[
+        "CLINICAL_QUERY",
+        "CALCULATOR_EXECUTION",
+        "CLINICAL_REQUEST_REFUSED",
+        "CLINICAL_STREAM_ABORTED",
+    ],
+    index_version: str = "",
+    cited_chunk_ids: Sequence[str] | None = None,
+    honesty_flags: Sequence[str] | None = None,
+    latency_ms: int = 0,
+    reason_code: str | None = None,
+    route_code: str | None = None,
+) -> None:
+    """Write clinical audit entry; log error code only on failure without changing response."""
+    if repo is None:
+        return
+    try:
+        repo.record_clinical_audit(
+            sub=sub,
+            event_type=event_type,
+            index_version=index_version,
+            cited_chunk_ids=cited_chunk_ids or [],
+            honesty_flags=honesty_flags or [],
+            latency_ms=latency_ms,
+            reason_code=reason_code,
+            route_code=route_code,
+        )
+    except Exception as exc:
+        logger.warning("clinical_audit_write_failed error=%s", type(exc).__name__)
+
+
+def _resolve_signed_in_sub(request: Request) -> str | None:
+    """Return verified caller sub if request carries valid auth or test override, else None."""
+    override = request.app.dependency_overrides.get(get_current_doctor)
+    if callable(override):
+        try:
+            identity = override()
+            return str(identity.sub) if getattr(identity, "sub", None) else None
+        except Exception:
+            return None
+    try:
+        cfg_provider = request.app.dependency_overrides.get(get_settings, get_settings)
+        cfg = cfg_provider()
+        header_name = getattr(request.app.state, "auth_token_header", "Authorization")
+        token = _extract_id_token(request, header_name)
+        claims = decode_cognito_jwt(token, cfg)
+        identity = claims_to_identity(claims)
+        return identity.sub
+    except Exception:
+        return None
+
+
 def install_safe_validation_handler(application: FastAPI) -> None:
     """Return 422 with safe field locations/types only (no input, ctx, or extra keys)."""
 
     @application.exception_handler(RequestValidationError)
     def _handle_validation_error(
-        _request: Request, exc: RequestValidationError
+        request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        route_code = clinical_route_code(request.url.path)
+        if route_code is not None and not getattr(
+            request.state, "clinical_audit_recorded", False
+        ):
+            sub = _resolve_signed_in_sub(request)
+            if sub:
+                repo = getattr(request.app.state, "auth_repository", None)
+                safe_record_clinical_audit(
+                    repo,
+                    sub=sub,
+                    event_type="CLINICAL_REQUEST_REFUSED",
+                    reason_code="validation",
+                    route_code=route_code,
+                )
+                request.state.clinical_audit_recorded = True
         return JSONResponse(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             content={"detail": sanitize_validation_errors(exc.errors())},
@@ -227,9 +317,18 @@ def require_verified_doctor(
     repo: Annotated[DoctorAuthRepository, Depends(get_repository)],
 ) -> DoctorProfile:
     """Router-level SR-11 + VerifiedDoctor group enforcement for all `/clinical/*` routes."""
+    route_code = clinical_route_code(request.url.path) or "clinical"
     try:
         profile = repo.get_profile(doctor.sub, consistent_read=True)
     except Exception as exc:
+        safe_record_clinical_audit(
+            repo,
+            sub=doctor.sub,
+            event_type="CLINICAL_REQUEST_REFUSED",
+            reason_code="other",
+            route_code=route_code,
+        )
+        request.state.clinical_audit_recorded = True
         raise ApiJsonError(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             {"error": "profile_unavailable"},
@@ -237,12 +336,28 @@ def require_verified_doctor(
 
     if profile is None or profile.verification_status != "VERIFIED":
         current_status = profile.verification_status if profile else "UNVERIFIED"
+        safe_record_clinical_audit(
+            repo,
+            sub=doctor.sub,
+            event_type="CLINICAL_REQUEST_REFUSED",
+            reason_code="not_verified",
+            route_code=route_code,
+        )
+        request.state.clinical_audit_recorded = True
         raise ApiJsonError(
             status.HTTP_403_FORBIDDEN,
             {"error": "not_verified", "status": current_status},
         )
 
     if "VerifiedDoctor" not in doctor.groups:
+        safe_record_clinical_audit(
+            repo,
+            sub=doctor.sub,
+            event_type="CLINICAL_REQUEST_REFUSED",
+            reason_code="group_missing",
+            route_code=route_code,
+        )
+        request.state.clinical_audit_recorded = True
         raise ApiJsonError(
             status.HTTP_403_FORBIDDEN,
             {"error": "group_missing"},

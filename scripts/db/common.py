@@ -96,6 +96,45 @@ def _error_text(exc: Exception) -> str:
     return " ".join(parts).lower()
 
 
+def is_aws_auth_or_sso_error(exc: Exception) -> bool:
+    """Return True if exception reflects expired AWS SSO session or missing credentials."""
+    sso_error_names = {
+        "UnauthorizedSSOTokenError",
+        "TokenRetrievalError",
+        "SSOTokenLoadError",
+        "NoCredentialsError",
+    }
+    if type(exc).__name__ in sso_error_names:
+        return True
+    try:
+        from botocore.exceptions import (
+            NoCredentialsError,
+            SSOTokenLoadError,
+            TokenRetrievalError,
+            UnauthorizedSSOTokenError,
+        )
+
+        if isinstance(
+            exc,
+            (
+                UnauthorizedSSOTokenError,
+                TokenRetrievalError,
+                SSOTokenLoadError,
+                NoCredentialsError,
+            ),
+        ):
+            return True
+    except ImportError:
+        pass
+    return False
+
+
+def format_sso_expired_message(profile: str = DEFAULT_PROFILE) -> str:
+    """Return actionable single-line SSO relogin hint."""
+    clean_profile = (profile or DEFAULT_PROFILE).strip() or DEFAULT_PROFILE
+    return f"AWS SSO session expired. Run: aws sso login --profile {clean_profile}"
+
+
 def is_resuming_error(exc: Exception) -> bool:
     text = _error_text(exc)
     return "databaseresumingexception" in text or "resuming" in text
