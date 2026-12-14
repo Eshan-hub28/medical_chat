@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import {
   CheckCircle2,
@@ -50,6 +50,7 @@ import {
   signUpDoctor,
 } from "@/lib/cognito-auth";
 import {
+  ClinicalApiError,
   deleteAllChatHistory,
   deleteChatHistoryConversation,
   getChatHistoryDetail,
@@ -229,13 +230,97 @@ export function AuthWorkspace({
     setTokens(nextTokens);
   }, []);
 
+  const verificationRefreshInFlightRef = useRef<Promise<void> | null>(null);
+  const sessionEndedRef = useRef(false);
+
+  useEffect(() => {
+    if (tokens) {
+      sessionEndedRef.current = false;
+    }
+  }, [tokens]);
+
+  const handleSessionEnded = useCallback(() => {
+    if (sessionEndedRef.current) {
+      return;
+    }
+    sessionEndedRef.current = true;
+    saveStoredSession(null);
+    resetWorkspace();
+    setTokens(null);
+    setMe(null);
+    setIdleWarningSecondsLeft(null);
+    setMode("SIGN_IN");
+    setPassword("");
+    setTotpCode("");
+    setAuthNotice(null);
+    setAuthError("Your session ended. Please sign in again.");
+  }, [resetWorkspace]);
+
+  const handleVerificationInactive = useCallback(async () => {
+    if (!runtimeConfig?.apiUrl || !tokens) {
+      return;
+    }
+    if (verificationRefreshInFlightRef.current) {
+      return verificationRefreshInFlightRef.current;
+    }
+    const run = (async () => {
+      try {
+        const res = await authorizedFetch(
+          `${runtimeConfig.apiUrl}/me`,
+          {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            cache: "no-store",
+          },
+          {
+            cognitoConfig,
+            tokens,
+            onTokensRefreshed: handleTokensRefreshed,
+            onSessionExpired: handleSessionEnded,
+          }
+        );
+        if (res.status === 401 || res.status === 403) {
+          handleSessionEnded();
+          return;
+        }
+        if (!res.ok) {
+          return;
+        }
+        const refreshedMe = (await res.json()) as MePayload;
+        setMe(refreshedMe);
+      } catch {
+        // Stay signed in on 5xx or network errors
+      }
+    })();
+    verificationRefreshInFlightRef.current = run;
+    try {
+      await run;
+    } finally {
+      verificationRefreshInFlightRef.current = null;
+    }
+  }, [
+    cognitoConfig,
+    handleSessionEnded,
+    handleTokensRefreshed,
+    runtimeConfig?.apiUrl,
+    tokens,
+  ]);
+
   const sessionContext: CognitoSessionContext = useMemo(
     () => ({
       cognitoConfig,
       tokens,
       onTokensRefreshed: handleTokensRefreshed,
+      onSessionExpired: handleSessionEnded,
+      onVerificationInactive: handleVerificationInactive,
     }),
-    [cognitoConfig, tokens, handleTokensRefreshed]
+    [
+      cognitoConfig,
+      tokens,
+      handleTokensRefreshed,
+      handleSessionEnded,
+      handleVerificationInactive,
+    ]
   );
 
   const fetchMeProfile = useCallback(
@@ -246,6 +331,8 @@ export function AuthWorkspace({
     ) => {
       setProfileLoading(true);
       try {
+        const resolvedCognito =
+          cognitoOverride !== undefined ? cognitoOverride : cognitoConfig;
         const res = await authorizedFetch(
           `${apiUrl}/me`,
           {
@@ -254,22 +341,19 @@ export function AuthWorkspace({
             cache: "no-store",
           },
           {
-            cognitoConfig:
-              cognitoOverride !== undefined ? cognitoOverride : cognitoConfig,
+            cognitoConfig: resolvedCognito,
             tokens: sessionTokens,
             onTokensRefreshed: handleTokensRefreshed,
+            onSessionExpired: handleSessionEnded,
           }
         );
 
         if (res.status === 401) {
-          saveStoredSession(null);
-          setTokens(null);
-          setMe(null);
-          setAuthError("Your session has expired. Please sign in again.");
+          handleSessionEnded();
           return;
         }
         if (!res.ok) {
-          throw new Error(`Failed to load doctor profile (HTTP ${res.status})`);
+          throw new Error("Could not load your profile. Please try again.");
         }
         const payload = (await res.json()) as MePayload;
         setMe(payload);
@@ -277,10 +361,38 @@ export function AuthWorkspace({
           initForDoctor(payload.sub);
           try {
             const hist = await listChatHistory(apiUrl, {
-              cognitoConfig:
-                cognitoOverride !== undefined ? cognitoOverride : cognitoConfig,
+              cognitoConfig: resolvedCognito,
               tokens: sessionTokens,
               onTokensRefreshed: handleTokensRefreshed,
+              onSessionExpired: handleSessionEnded,
+              onVerificationInactive: async () => {
+                try {
+                  const meRetry = await authorizedFetch(
+                    `${apiUrl}/me`,
+                    {
+                      method: "GET",
+                      headers: { Accept: "application/json" },
+                      cache: "no-store",
+                    },
+                    {
+                      cognitoConfig: resolvedCognito,
+                      tokens: sessionTokens,
+                      onTokensRefreshed: handleTokensRefreshed,
+                      onSessionExpired: handleSessionEnded,
+                    }
+                  );
+                  if (meRetry.status === 401 || meRetry.status === 403) {
+                    handleSessionEnded();
+                    return;
+                  }
+                  if (!meRetry.ok) {
+                    return;
+                  }
+                  setMe((await meRetry.json()) as MePayload);
+                } catch {
+                  // Stay signed in on 5xx or network errors
+                }
+              },
             });
             if (hist.conversations.length > 0 || hist.next_token) {
               setConversationsFromHistory(hist.conversations, hist.next_token);
@@ -294,7 +406,9 @@ export function AuthWorkspace({
         }
       } catch (err) {
         setAuthError(
-          err instanceof Error ? err.message : "Unable to load doctor profile"
+          err instanceof ClinicalApiError
+            ? err.message
+            : "Could not load your profile. Please try again."
         );
       } finally {
         setProfileLoading(false);
@@ -302,18 +416,22 @@ export function AuthWorkspace({
     },
     [
       cognitoConfig,
+      handleSessionEnded,
       handleTokensRefreshed,
       initForDoctor,
       setConversationsFromHistory,
     ]
   );
 
+  const fetchMeProfileRef = useRef(fetchMeProfile);
+  fetchMeProfileRef.current = fetchMeProfile;
+
   // Purge any legacy browser-stored chat history on page load (DPDP compliance)
   useEffect(() => {
     purgeLegacyChatLocalStorage();
   }, []);
 
-  // Initialize runtime config and stored session
+  // Initialize runtime config and stored session (run once on mount)
   useEffect(() => {
     let active = true;
     void (async () => {
@@ -328,13 +446,13 @@ export function AuthWorkspace({
         const initCognito = cfg.cognitoClientId
           ? { region: cfg.awsRegion, clientId: cfg.cognitoClientId }
           : null;
-        await fetchMeProfile(cfg.apiUrl, existing, initCognito);
+        await fetchMeProfileRef.current(cfg.apiUrl, existing, initCognito);
       }
     })();
     return () => {
       active = false;
     };
-  }, [fetchMeProfile]);
+  }, []);
 
   const handleSignOut = useCallback(async () => {
     await signOutDoctor(cognitoConfig, tokens?.accessToken);
@@ -387,6 +505,7 @@ export function AuthWorkspace({
   }, [tokens, lastActivityMs, idleWarningMs, idleTimeoutMs, handleSignOut]);
 
   const completeAuthenticatedSession = async (nextTokens: AuthTokens) => {
+    sessionEndedRef.current = false;
     saveStoredSession(nextTokens);
     setTokens(nextTokens);
     setLastActivityMs(Date.now());
@@ -650,12 +769,7 @@ export function AuthWorkspace({
       );
 
       if (!res.ok) {
-        const errBody = (await res.json().catch(() => null)) as {
-          detail?: string;
-        } | null;
-        throw new Error(
-          errBody?.detail ?? `Submission failed (HTTP ${res.status})`
-        );
+        throw new Error("Submission failed. Please try again.");
       }
 
       const updatedProfile = (await res.json()) as DoctorProfile;
@@ -674,7 +788,9 @@ export function AuthWorkspace({
       );
     } catch (err) {
       setVerifyError(
-        err instanceof Error ? err.message : "Failed to submit credentials"
+        err instanceof ClinicalApiError
+          ? err.message
+          : "Submission failed. Please try again."
       );
     } finally {
       setVerifyBusy(false);
@@ -1286,6 +1402,7 @@ export function AuthWorkspace({
               auth={sessionContext}
               drugSafetyMode={drugSafetyMode}
               patientContextEnabled={Boolean(runtimeConfig.patientContextEnabled)}
+              onSignOut={() => void handleSignOut()}
             />
           ) : null}
 

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="DocPedia">
+  <rect width="64" height="64" rx="14" fill="#0f4c5c" />
+  <rect x="4" y="4" width="56" height="56" rx="11" fill="none" stroke="#e0f2fe" stroke-opacity="0.35" stroke-width="2" />
+  <path d="M20 16h13c11 0 17 6.5 17 16s-6 16-17 16H20V16zm8 7v18h5c6.5 0 10-3.5 10-9s-3.5-9-10-9h-5z" fill="#ffffff" />
+</svg>

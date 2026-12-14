@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CheckCircle2, RefreshCw, ShieldAlert, UserCheck } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   type ApiAuth,
+  ClinicalApiError,
   fetchDoctorQueue,
   submitDoctorDecision,
 } from "@/lib/clinical-api";
@@ -41,22 +42,29 @@ export function ReviewerQueue({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const authRef = useRef(auth);
+  authRef.current = auth;
+
   const loadQueue = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const items = await fetchDoctorQueue(
         apiUrl,
-        auth,
+        authRef.current,
         filterStatus === "PENDING" ? "PENDING" : undefined
       );
       setProfiles(items);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load verification queue");
+      setError(
+        err instanceof ClinicalApiError
+          ? err.message
+          : "Could not load the request."
+      );
     } finally {
       setLoading(false);
     }
-  }, [apiUrl, auth, filterStatus]);
+  }, [apiUrl, filterStatus]);
 
   useEffect(() => {
     void loadQueue();
@@ -78,7 +86,7 @@ export function ReviewerQueue({
     try {
       const updated = await submitDoctorDecision(
         apiUrl,
-        auth,
+        authRef.current,
         targetSub,
         decision,
         note || (decision === "VERIFIED" ? "Verified against NMC/SMC register" : undefined)
@@ -89,7 +97,11 @@ export function ReviewerQueue({
       await loadQueue();
       await onDecisionApplied?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to apply decision");
+      setError(
+        err instanceof ClinicalApiError
+          ? err.message
+          : "Could not update the request."
+      );
     } finally {
       setBusySub(null);
     }

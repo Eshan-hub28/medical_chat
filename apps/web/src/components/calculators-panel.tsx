@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Calculator, Clock } from "lucide-react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -17,8 +17,10 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   type ApiAuth,
+  ClinicalApiError,
   executeCalculator,
   fetchCalculators,
+  mapClinicalError,
 } from "@/lib/clinical-api";
 import type {
   CalculatorInfo,
@@ -65,10 +67,13 @@ export function CalculatorsPanel({ apiUrl, auth }: CalculatorsPanelProps) {
   const [error, setError] = useState<string | null>(null);
   const [output, setOutput] = useState<CalculatorOutput | null>(null);
 
+  const authRef = useRef(auth);
+  authRef.current = auth;
+
   useEffect(() => {
     let active = true;
     setLoading(true);
-    fetchCalculators(apiUrl, auth)
+    fetchCalculators(apiUrl, authRef.current)
       .then((items) => {
         if (!active) return;
         setCalculators(items);
@@ -79,7 +84,11 @@ export function CalculatorsPanel({ apiUrl, auth }: CalculatorsPanelProps) {
       })
       .catch((err) => {
         if (!active) return;
-        setError(err instanceof Error ? err.message : "Failed to load calculators");
+        setError(
+          err instanceof ClinicalApiError
+            ? err.message
+            : mapClinicalError(null).message
+        );
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -87,7 +96,7 @@ export function CalculatorsPanel({ apiUrl, auth }: CalculatorsPanelProps) {
     return () => {
       active = false;
     };
-  }, [apiUrl, auth]);
+  }, [apiUrl]);
 
   const selectedCalc = useMemo(
     () => calculators.find((c) => c.calculator_id === selectedId) ?? null,
@@ -130,13 +139,17 @@ export function CalculatorsPanel({ apiUrl, auth }: CalculatorsPanelProps) {
     try {
       const res = await executeCalculator(
         apiUrl,
-        auth,
+        authRef.current,
         selectedCalc.calculator_id,
         payload
       );
       setOutput(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Calculation failed");
+      setError(
+        err instanceof ClinicalApiError
+          ? err.message
+          : mapClinicalError(null).message
+      );
     } finally {
       setRunning(false);
     }

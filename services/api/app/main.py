@@ -73,7 +73,7 @@ def create_app(
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
         description=(
-            "DocPedia Clinical Decision Support & Reference API. "
+            "DocPedia Clinical Reference API. "
             "Advisory-only outputs grounded in verified clinical evidence."
         ),
         openapi_url="/openapi.json",

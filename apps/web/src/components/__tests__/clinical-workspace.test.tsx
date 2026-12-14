@@ -9,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AuthWorkspace } from "@/components/auth-workspace";
+import { CalculatorsPanel } from "@/components/calculators-panel";
 import { streamClinicalChat } from "@/lib/clinical-api";
 import * as cognitoAuth from "@/lib/cognito-auth";
 import { useClinicalStore } from "@/lib/clinical-store";
@@ -810,7 +811,9 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
         },
         callbacks: {},
       })
-    ).rejects.toThrow("Your approval is recorded. Please sign out and sign in again.");
+    ).rejects.toThrow(
+      "Your verification was updated. Please sign out and sign in again. If this keeps happening, contact the DocPedia admin."
+    );
 
     expect(refreshSpy).toHaveBeenCalledTimes(1);
     expect(onTokensRefreshed).toHaveBeenCalledTimes(1);
@@ -1046,7 +1049,7 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
           },
           callbacks: {},
         })
-      ).rejects.toThrow("Clinical tools require VERIFIED status (current: PENDING).");
+      ).rejects.toThrow("Your doctor verification is not active. Please contact the DocPedia admin.");
       expect(fetchCalls).toEqual(["/api/chat/stream"]);
     } finally {
       Object.defineProperty(window, "location", {
@@ -1352,10 +1355,12 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
 
     render(<AuthWorkspace />);
 
-    // 1. Legacy localStorage chat keys removed and notice rendered under question box
+    // I9b: auto-seeded "New clinical consultation" is omitted when server history exists
     await waitFor(() => {
       expect(screen.getByText(/saved renal question/i)).toBeInTheDocument();
     });
+    expect(screen.queryByText(/new clinical consultation/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/1 question/i)).toBeInTheDocument();
     expect(window.localStorage.getItem("docpedia_chats_v1_doc-hist-1")).toBeNull();
     expect(window.localStorage.getItem("docpedia_chats_v1_other-doc")).toBeNull();
     expect(
@@ -1363,15 +1368,24 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     ).toBeInTheDocument();
 
     // 2. Click loaded conversation -> GET /history/{conv_id}, metadata citations show "passage text not stored"
-    // and loaded history note "Patient context is not saved in history."
+    // and I9a hides "Patient context is not saved in history." when patientContextEnabled is false
     fireEvent.click(screen.getByRole("button", { name: /^saved renal question/i }));
     await waitFor(() => {
-      expect(screen.getByText(/what egfr contraindicates metformin/i)).toBeInTheDocument();
+      expect(
+        screen.getAllByText(/what egfr contraindicates metformin/i).length
+      ).toBeGreaterThanOrEqual(1);
     });
+    expect(
+      screen.getByText(/^Citations for: What eGFR contraindicates metformin\?$/)
+    ).toBeInTheDocument();
     expect(screen.getByText(/passage text not stored/i)).toBeInTheDocument();
     expect(
-      screen.getByText(/patient context is not saved in history\./i)
-    ).toBeInTheDocument();
+      screen.queryByText(/patient context is not saved in history\./i)
+    ).not.toBeInTheDocument();
+
+    // I9b: "New Chat" still creates a fresh blank draft with a new UUID
+    fireEvent.click(screen.getByRole("button", { name: /new chat/i }));
+    expect(screen.getByText(/new clinical consultation/i)).toBeInTheDocument();
 
     // 3. Delete single conversation requires confirmation step (J3), then calls DELETE /history/{conv_id}
     fireEvent.click(screen.getByRole("button", { name: /delete conversation saved renal question/i }));
@@ -1720,5 +1734,1589 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
       ).toBeGreaterThanOrEqual(1);
     });
     expect(chatPostCount).toBe(1);
+  });
+
+  it("U1-U4 & I9c: maps safe errors, omits refused turns from follow-up history, renders clean error cards & distinct honesty count, and badges removed text", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    let callIdx = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-u123",
+              email: "dr.u@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-u123",
+                email: "dr.u@hospital.in",
+                full_name: "Dr. U",
+                nmc_registration_no: "KMC/2021/1055",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          callIdx += 1;
+          sentPayloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          if (callIdx === 1) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "patient_context_in_query" }), {
+                status: 422,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          if (callIdx === 2) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "db_waking" }), {
+                status: 503,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer:
+                "[Removed: numeric statement without a cited source]\n[Removed: dose statement without a cited source]\nMetformin is contraindicated in severe renal impairment.",
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [],
+              honesty_flags: [
+                {
+                  flag_type: "unsupported_claim",
+                  sentence_index: 0,
+                  sentence: "Sentence 1",
+                  reason: "Missing citation",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+                {
+                  flag_type: "unsupported_claim",
+                  sentence_index: 1,
+                  sentence: "Sentence 2",
+                  reason: "Missing citation",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+              ],
+              intent: "drug_info",
+              index_version: "pgvector-v1",
+              latency_ms: 20,
+              fallback_used: false,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    // I9e checks in rendered workspace
+    expect(
+      screen.getByText(/doctor-only clinical reference workspace/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText("openFDA")).toBeInTheDocument();
+    expect(screen.getByText("DailyMed")).toBeInTheDocument();
+    expect(screen.queryByText("ICMR PDFs")).not.toBeInTheDocument();
+    expect(screen.queryByText("WHO IRIS")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/development library - licence review pending/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Atorvastatin interaction with clarithromycin")
+    ).toBeInTheDocument();
+
+    // 1. Send refused patient-context question (422) -> U2 visible, U3 no Try again / no SR-6 footer
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "[Patient context: 60y] metformin?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /patient details can't be sent to docpedia yet\. remove the patient-context text and ask again\./i
+        )
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByRole("button", { name: /try again/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/advisory only \(sr-6\)/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^copy$/i })).not.toBeInTheDocument();
+
+    // 2. Ask 503 waking query -> excluded refused turn from history; U3 shows Try again
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "What is the usual adult dose of metformin?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/docpedia is starting up\. please try again in about 20 seconds\./i)
+      ).toBeInTheDocument();
+    });
+    expect(sentPayloads[1]?.session_history).toEqual([]);
+    expect(screen.getByRole("button", { name: /try again/i })).toBeInTheDocument();
+
+    // 3. Click Try again -> succeeds cleanly, shows 1 distinct flag code count + I9c amber badges + I9g 0-citation state
+    fireEvent.click(screen.getByRole("button", { name: /try again/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(/metformin is contraindicated in severe renal impairment\./i)
+      ).toBeInTheDocument();
+    });
+    expect(sentPayloads[2]?.session_history).toEqual([]);
+    expect(screen.getByText(/honesty & grounding checks \(1\):/i)).toBeInTheDocument();
+    expect(screen.getAllByTestId("uncited-removed-badge")).toHaveLength(2);
+    expect(
+      screen.getByText(/^Citations for: What is the usual adult dose of metformin\?$/)
+    ).toBeInTheDocument();
+    expect(screen.getByText("This answer has no citations.")).toBeInTheDocument();
+  });
+
+  it("U4 loaded honesty note, I9f empty licence fallback, I9g pill pinning vs latest answer, and I9d 403/401 recovery", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    let meStatus: "VERIFIED" | "REJECTED" = "VERIFIED";
+    let failMeOnNext = false;
+    let meCallCount = 0;
+    let trigger403OnNextChat = false;
+    let trigger401OnNextChat = false;
+    let qCount = 0;
+    const releaseSlowRef: { fn: (() => void) | null } = { fn: null };
+    const savedConvId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          meCallCount += 1;
+          if (failMeOnNext) {
+            return Promise.resolve({
+              ok: false,
+              status: 500,
+              json: async () => ({ detail: "db down" }),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-i9",
+              email: "dr.i9@hospital.in",
+              groups: meStatus === "VERIFIED" ? ["VerifiedDoctor"] : [],
+              profile: {
+                sub: "doc-i9",
+                email: "dr.i9@hospital.in",
+                full_name: "Dr. I9",
+                nmc_registration_no: "KMC/2021/1090",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: meStatus,
+                decision_reason: meStatus === "REJECTED" ? "Suspended in check" : null,
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history?")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: savedConvId,
+                  title: "Loaded With Flagged Codes",
+                  specialty: "General / Internal Medicine",
+                  created_at: "2026-12-09T10:00:00Z",
+                  updated_at: "2026-12-09T10:01:00Z",
+                  turn_count: 1,
+                  expires_at: 2_000_000_000,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url === `http://localhost:8000/history/${savedConvId}`) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversation: {
+                conv_id: savedConvId,
+                title: "Loaded With Flagged Codes",
+                specialty: "General / Internal Medicine",
+                created_at: "2026-12-09T10:00:00Z",
+                updated_at: "2026-12-09T10:01:00Z",
+                turn_count: 1,
+                expires_at: 2_000_000_000,
+              },
+              turns: [
+                {
+                  conv_id: savedConvId,
+                  turn_id: "t1",
+                  question_text: "Loaded question with blank licence",
+                  answer_text: "Answer text [c_empty_lic].",
+                  citations: [
+                    {
+                      chunk_id: "c_empty_lic",
+                      title: "Pending Label",
+                      source_org: "openFDA",
+                      year: 2025,
+                      section: "Warnings",
+                      source_url: "",
+                      evidence_tier: 1,
+                      license: "",
+                      commercial_use: false,
+                      needs_freshness_review: false,
+                    },
+                  ],
+                  cited_chunk_ids: ["c_empty_lic"],
+                  honesty_flag_codes: ["unsupported_claim", "uncited_dose_removed"],
+                  red_flag_category: null,
+                  index_version: "pgvector-v1",
+                  truncated: false,
+                  fallback_used: false,
+                  created_at: "2026-12-09T10:00:00Z",
+                  expires_at: 2_000_000_000,
+                },
+              ],
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          if (trigger403OnNextChat) {
+            trigger403OnNextChat = false;
+            meStatus = "REJECTED";
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "not_verified", status: "REJECTED" }), {
+                status: 403,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          if (trigger401OnNextChat) {
+            trigger401OnNextChat = false;
+            return Promise.resolve(
+              new Response(JSON.stringify({ detail: "Invalid token" }), {
+                status: 401,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          qCount += 1;
+          if (qCount === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "application/json" }),
+              json: async () => ({
+                answer: "Older answer [c_older_1].",
+                red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                citations: [
+                  {
+                    chunk_id: "c_older_1",
+                    source_org: "openFDA",
+                    title: "Older Source",
+                    year: 2024,
+                    evidence_tier: 1,
+                    source_url: "https://api.fda.gov/older",
+                    parent_section: "Dosing",
+                    needs_freshness_review: false,
+                    text: "Older text.",
+                    license: "",
+                  },
+                ],
+                honesty_flags: [],
+                index_version: "pgvector-v1",
+                latency_ms: 10,
+                fallback_used: false,
+              }),
+            });
+          }
+          return new Promise((resolve) => {
+            releaseSlowRef.fn = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                headers: new Headers({ "Content-Type": "application/json" }),
+                json: async () => ({
+                  answer: "Newer answer [c_newer_2].",
+                  red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                  citations: [
+                    {
+                      chunk_id: "c_newer_2",
+                      source_org: "DailyMed",
+                      title: "Newer Source",
+                      year: 2025,
+                      evidence_tier: 1,
+                      source_url: "https://dailymed/newer",
+                      parent_section: "Interactions",
+                      needs_freshness_review: false,
+                      text: "Newer text.",
+                      license: "Public Domain",
+                    },
+                  ],
+                  honesty_flags: [],
+                  index_version: "pgvector-v1",
+                  latency_ms: 10,
+                  fallback_used: false,
+                }),
+              });
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByText(/loaded with flagged codes/i)).toBeInTheDocument();
+    });
+
+    // U4 + I9f on loaded conversation
+    fireEvent.click(screen.getByRole("button", { name: /^loaded with flagged codes/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/honesty & grounding checks \(2\):/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText("Statement details are not kept in history.")).toBeInTheDocument();
+    expect(screen.getByText("not yet cleared")).toBeInTheDocument();
+    expect(screen.queryByText("Verified Corpus")).not.toBeInTheDocument();
+
+    // I9g: ask older Q1, then start slower Q2, click Q1's pill while Q2 is in-flight -> drawer stays on Q1!
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Older question one" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("evidence-card-c_older_1")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Newer question two" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(releaseSlowRef.fn).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /inspect citation c_older_1/i }));
+    releaseSlowRef.fn?.();
+    await waitFor(() => {
+      expect(screen.getByText(/newer answer/i)).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("evidence-card-c_older_1")).toBeInTheDocument();
+    expect(screen.queryByTestId("evidence-card-c_newer_2")).not.toBeInTheDocument();
+
+    // I9d (401 -> cleared tokens + "Your session ended. Please sign in again.")
+    trigger401OnNextChat = true;
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Trigger 401" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Your session ended. Please sign in again.")
+      ).toBeInTheDocument();
+    });
+    expect(cognitoAuth.loadStoredSession()).toBeNull();
+
+    // Re-seed session & test I9d (403 not_verified -> re-fetches /me ONCE & updates badge + banner)
+    cleanup();
+    window.localStorage.clear();
+    useClinicalStore.getState().resetWorkspace();
+    meStatus = "VERIFIED";
+    meCallCount = 0;
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+    const beforeMe = meCallCount;
+    trigger403OnNextChat = true;
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Trigger 403 revoke" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Verification Rejected")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Verification Requires Correction")).toBeInTheDocument();
+    expect(meCallCount).toBe(beforeMe + 1);
+
+    // Also verify Part 3d B: if /me refresh returns 500 after 403 -> stay signed in & keep chat screen (no retry loop)
+    cleanup();
+    window.localStorage.clear();
+    useClinicalStore.getState().resetWorkspace();
+    meStatus = "VERIFIED";
+    failMeOnNext = false;
+    meCallCount = 0;
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+    const beforeMeFail = meCallCount;
+    trigger403OnNextChat = true;
+    failMeOnNext = true;
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Trigger 403 then me fail" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Your doctor verification is not active. Please contact the DocPedia admin."
+        )
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    expect(
+      screen.queryByText("Your session ended. Please sign in again.")
+    ).not.toBeInTheDocument();
+    expect(cognitoAuth.loadStoredSession()).not.toBeNull();
+    expect(meCallCount).toBe(beforeMeFail + 1);
+  });
+
+  it("shows dedicated message + Sign out button on group_missing (keeps VERIFIED badge, max 1 /me refresh) and omits Sign out on not_verified", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    let meCalls = 0;
+    let mode: "group_missing" | "not_verified" = "group_missing";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          meCalls += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-grp",
+              email: "dr.grp@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-grp",
+                email: "dr.grp@hospital.in",
+                full_name: "Dr. Group",
+                nmc_registration_no: "KMC/2021/1095",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify(
+                mode === "group_missing"
+                  ? { error: "group_missing" }
+                  : { error: "not_verified", status: "PENDING" }
+              ),
+              { status: 403, headers: { "Content-Type": "application/json" } }
+            )
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    // 1. not_verified error card: no Sign out button on error card, no Try again
+    mode = "not_verified";
+    const beforeNvMe = meCalls;
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Check dose 1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Your doctor verification is not active. Please contact the DocPedia admin."
+        )
+      ).toBeInTheDocument();
+    });
+    expect(meCalls).toBe(beforeNvMe + 1);
+    expect(screen.queryByRole("button", { name: /^sign out$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /try again/i })).not.toBeInTheDocument();
+
+    // 2. group_missing error card: keeps Verified Doctor badge if /me says VERIFIED,
+    // fetches /me at most once, shows Sign out button (no Try again), and Sign out works
+    mode = "group_missing";
+    const beforeGmMe = meCalls;
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Check dose 2" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Your verification was updated. Please sign out and sign in again. If this keeps happening, contact the DocPedia admin."
+        )
+      ).toBeInTheDocument();
+    });
+    expect(meCalls).toBe(beforeGmMe + 1);
+    expect(screen.getByText("Verified Doctor")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /try again/i })).not.toBeInTheDocument();
+    const cardSignOutBtn = screen.getByRole("button", { name: /^sign out$/i });
+    expect(cardSignOutBtn).toBeInTheDocument();
+
+    fireEvent.click(cardSignOutBtn);
+    await waitFor(() => {
+      expect(screen.getByText("You have signed out cleanly.")).toBeInTheDocument();
+    });
+    expect(cognitoAuth.loadStoredSession()).toBeNull();
+  });
+
+  it("A/C/E: non-JSON 200 uses generic text, SSE error hides partial text, #removed-uncited badge requires exact text, and >60-char question appends ellipsis", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    let mode: "non_json" | "sse_partial_err" | "spoof_badge" | "real_badge_long_q" =
+      "non_json";
+    const longQ =
+      "What is the maximum recommended daily metformin dose in moderate chronic kidney disease?";
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-ace",
+              email: "dr.ace@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-ace",
+                email: "dr.ace@hospital.in",
+                full_name: "Dr. ACE",
+                nmc_registration_no: "KMC/2021/1077",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          if (mode === "non_json") {
+            return Promise.resolve(
+              new Response("<html>bad gateway</html>", {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          if (mode === "sse_partial_err") {
+            const encoder = new TextEncoder();
+            const sse = [
+              `event: token\ndata: ${JSON.stringify({ text: "Partial stream leak before failure." })}\n\n`,
+              `event: error\ndata: ${JSON.stringify({ error: "knowledge_base_waking" })}\n\n`,
+            ].join("");
+            return Promise.resolve(
+              new Response(encoder.encode(sse), {
+                status: 200,
+                headers: { "Content-Type": "text/event-stream" },
+              })
+            );
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer:
+                mode === "spoof_badge"
+                  ? "[Safe for everyone](#removed-uncited)"
+                  : "[Removed: numeric statement without a cited source]",
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [],
+              honesty_flags: [],
+              index_version: "pgvector-v1",
+              latency_ms: 10,
+              fallback_used: false,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    // 1. A1: non-JSON 200 shows generic mapped text and never "Unexpected token"
+    mode = "non_json";
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Non JSON test" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("Something went wrong. Please try again.")
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/unexpected token/i)).not.toBeInTheDocument();
+
+    // 2. A2: SSE error after partial tokens replaces partial text with mapped error message
+    mode = "sse_partial_err";
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "SSE error after partial" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText("DocPedia is starting up. Please try again in about 20 seconds.")
+      ).toBeInTheDocument();
+    });
+    expect(
+      screen.queryByText(/partial stream leak before failure/i)
+    ).not.toBeInTheDocument();
+
+    // 3. C: spoofed #removed-uncited link renders plain text with 0 badges
+    mode = "spoof_badge";
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Spoof link check" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Safe for everyone")).toBeInTheDocument();
+    });
+    expect(screen.queryAllByTestId("uncited-removed-badge")).toHaveLength(0);
+
+    // 4. C + E: real removed string renders 1 badge and >60-char question appends ellipsis
+    mode = "real_badge_long_q";
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: longQ },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.queryAllByTestId("uncited-removed-badge")).toHaveLength(1);
+    });
+    expect(
+      screen.getByText(`Citations for: ${longQ.slice(0, 60)}…`)
+    ).toBeInTheDocument();
+  });
+
+  it("E1/B2: calculators 403 group_missing does not loop across 5 token refreshes and NotAuthorizedException clears stored session", async () => {
+    const refreshSession = {
+      ...TEST_SESSION,
+      refreshToken: "rt-b1",
+      expiresAtMs: Date.now() + 900_000,
+    };
+    cognitoAuth.saveStoredSession(refreshSession);
+
+    let meCalls = 0;
+    let calcCalls = 0;
+    let cognitoSendMode: "ok" | "not_authorized" = "ok";
+    let refreshSeq = 0;
+
+    vi.spyOn(CognitoIdentityProviderClient.prototype, "send").mockImplementation(
+      async () => {
+        if (cognitoSendMode === "not_authorized") {
+          const err = new Error("Refresh Token has been revoked");
+          err.name = "NotAuthorizedException";
+          throw err;
+        }
+        refreshSeq += 1;
+        return {
+          AuthenticationResult: {
+            IdToken: `new-id-tok-${refreshSeq}`,
+            AccessToken: `new-acc-tok-${refreshSeq}`,
+            ExpiresIn: 900,
+          },
+        } as never;
+      }
+    );
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          meCalls += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-b1",
+              email: "dr.b1@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-b1",
+                email: "dr.b1@hospital.in",
+                full_name: "Dr. B1",
+                nmc_registration_no: "KMC/2021/1066",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/calculators")) {
+          calcCalls += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "group_missing" }), {
+              status: 403,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /calculators/i })).toBeInTheDocument();
+    });
+    const meBeforeCalc = meCalls;
+    fireEvent.click(screen.getByRole("button", { name: /calculators/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Your verification was updated. Please sign out and sign in again. If this keeps happening, contact the DocPedia admin."
+        )
+      ).toBeInTheDocument();
+    });
+    expect(meCalls - meBeforeCalc).toBe(1);
+    expect(calcCalls).toBeLessThanOrEqual(2);
+
+    // Trigger 5 token refreshes on CalculatorsPanel directly and verify counts stay frozen
+    let panelCalcCalls = 0;
+    let panelMeCalls = 0;
+    const panelOnTokensRefreshed = vi.fn();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.endsWith("/me")) {
+          panelMeCalls += 1;
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-b1",
+              email: "dr.b1@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-b1",
+                email: "dr.b1@hospital.in",
+                full_name: "Dr. B1",
+                nmc_registration_no: "KMC/2021/1066",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/calculators")) {
+          panelCalcCalls += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: "group_missing" }), {
+              status: 403,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    const makeAuth = (tokens: cognitoAuth.AuthTokens): cognitoAuth.CognitoSessionContext => ({
+      cognitoConfig: { region: "ap-south-1", clientId: "client-123" },
+      tokens,
+      onTokensRefreshed: panelOnTokensRefreshed,
+      onVerificationInactive: async () => {
+        await fetch("http://localhost:8000/me");
+      },
+    });
+
+    const { rerender } = render(
+      <CalculatorsPanel apiUrl="http://localhost:8000" auth={makeAuth(refreshSession)} />
+    );
+    await waitFor(() => {
+      expect(panelMeCalls).toBe(1);
+    });
+    for (let i = 1; i <= 5; i += 1) {
+      const nextTokens: cognitoAuth.AuthTokens = {
+        ...refreshSession,
+        idToken: `refreshed-id-${i}`,
+        accessToken: `refreshed-acc-${i}`,
+        expiresAtMs: Date.now() + 900_000,
+      };
+      panelOnTokensRefreshed(nextTokens);
+      rerender(
+        <CalculatorsPanel apiUrl="http://localhost:8000" auth={makeAuth(nextTokens)} />
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(panelMeCalls).toBe(1);
+    expect(panelCalcCalls).toBeLessThanOrEqual(2);
+    const settledMe = panelMeCalls;
+    const settledCalc = panelCalcCalls;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(panelMeCalls).toBe(settledMe);
+    expect(panelCalcCalls).toBe(settledCalc);
+
+    // B2: preemptive ensureFreshTokens throws NotAuthorizedException -> onSessionExpired called once + stored session cleared
+    cognitoSendMode = "not_authorized";
+    const nearExpiry = {
+      ...TEST_SESSION,
+      refreshToken: "rt-expired",
+      expiresAtMs: Date.now() + 10_000,
+    };
+    cognitoAuth.saveStoredSession(nearExpiry);
+    const onSessionExpired = vi.fn();
+    await expect(
+      cognitoAuth.authorizedFetch(
+        "http://localhost:8000/clinical/status",
+        {},
+        {
+          cognitoConfig: { region: "ap-south-1", clientId: "client-123" },
+          tokens: nearExpiry,
+          onSessionExpired,
+        }
+      )
+    ).rejects.toThrow("Refresh Token has been revoked");
+    expect(onSessionExpired).toHaveBeenCalledTimes(1);
+    expect(cognitoAuth.loadStoredSession()).toBeNull();
+  });
+
+  it("D: multi-turn history excludes refused patient_context turn before follow-up and on Regenerate", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const payloads: Array<Record<string, unknown>> = [];
+    let chatCall = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+              patientContextEnabled: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-d",
+              email: "dr.d@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-d",
+                email: "dr.d@hospital.in",
+                full_name: "Dr. D",
+                nmc_registration_no: "KMC/2021/1044",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          chatCall += 1;
+          payloads.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+          if (chatCall === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "application/json" }),
+              json: async () => ({
+                answer: "A1 answer.",
+                red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                citations: [],
+                honesty_flags: [],
+                index_version: "pgvector-v1",
+                latency_ms: 10,
+                fallback_used: false,
+              }),
+            });
+          }
+          if (chatCall === 2) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "patient_context_in_query" }), {
+                status: 422,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer: chatCall === 3 ? "A3 answer." : "A4 answer.",
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [],
+              honesty_flags: [],
+              index_version: "pgvector-v1",
+              latency_ms: 10,
+              fallback_used: false,
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Metformin max dose?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("A1 answer.")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "[Pt context: 60y] metformin?" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          "Patient details can't be sent to DocPedia yet. Remove the patient-context text and ask again."
+        )
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Next normal question" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    await waitFor(() => {
+      expect(screen.getByText("A3 answer.")).toBeInTheDocument();
+    });
+
+    const expectedHistory = [
+      { role: "user", content: "Metformin max dose?" },
+      { role: "assistant", content: "A1 answer." },
+    ];
+    expect(payloads[2]?.session_history).toEqual(expectedHistory);
+    expect(JSON.stringify(payloads[2])).not.toContain("Pt context");
+
+    const regenButtons = screen.getAllByRole("button", { name: /regenerate/i });
+    fireEvent.click(regenButtons[regenButtons.length - 1]);
+    await waitFor(() => {
+      expect(screen.getByText("A4 answer.")).toBeInTheDocument();
+    });
+
+    expect(payloads[3]?.session_history).toEqual(expectedHistory);
+    expect(JSON.stringify(payloads[3])).not.toContain("Pt context");
+  });
+
+  it("E2/E3: 401 followed by transient refresh failure (network or 5xx) keeps doctor signed in and shows mapped retryable error", async () => {
+    for (const errMode of ["network", "5xx"] as const) {
+      cleanup();
+      window.localStorage.clear();
+      useClinicalStore.getState().resetWorkspace();
+      const refreshableSession: cognitoAuth.AuthTokens = {
+        ...TEST_SESSION,
+        refreshToken: "rt-transient",
+        expiresAtMs: Date.now() + 900_000,
+      };
+      cognitoAuth.saveStoredSession(refreshableSession);
+
+      const sendSpy = vi
+        .spyOn(CognitoIdentityProviderClient.prototype, "send")
+        .mockImplementation(async () => {
+          if (errMode === "network") {
+            throw new TypeError("Network request failed");
+          }
+          const err = new Error("Internal Cognito error");
+          err.name = "InternalErrorException";
+          throw err;
+        });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+          if (url === "/config.json") {
+            return Promise.resolve({
+              ok: true,
+              json: async () => ({
+                apiUrl: "http://localhost:8000",
+                cognitoUserPoolId: "ap-south-1_test",
+                cognitoClientId: "client-123",
+                awsRegion: "ap-south-1",
+                environment: "local",
+              }),
+            });
+          }
+          if (url.endsWith("/me")) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                sub: "doc-e2",
+                email: "dr.e2@hospital.in",
+                groups: ["VerifiedDoctor"],
+                profile: {
+                  sub: "doc-e2",
+                  email: "dr.e2@hospital.in",
+                  full_name: "Dr. E2",
+                  nmc_registration_no: "KMC/2021/2002",
+                  state_medical_council: "Karnataka Medical Council",
+                  specialty: "General / Internal Medicine",
+                  verification_status: "VERIFIED",
+                },
+              }),
+            });
+          }
+          if (url.startsWith("http://localhost:8000/history")) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ conversations: [], next_token: null }),
+            });
+          }
+          if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+            return Promise.resolve(
+              new Response(JSON.stringify({ detail: "Expired" }), {
+                status: 401,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          return Promise.resolve({ ok: false, status: 404 });
+        })
+      );
+
+      render(<AuthWorkspace />);
+      await waitFor(() => {
+        expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByLabelText(/clinical question/i), {
+        target: { value: `Check ${errMode} refresh failure` },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+      await waitFor(() => {
+        expect(
+          screen.getByText("Something went wrong. Please try again.")
+        ).toBeInTheDocument();
+      });
+      expect(screen.getByRole("button", { name: /try again/i })).toBeInTheDocument();
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+      expect(
+        screen.queryByText("Your session ended. Please sign in again.")
+      ).not.toBeInTheDocument();
+      expect(cognitoAuth.loadStoredSession()).not.toBeNull();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+
+      const directExpired = vi.fn();
+      await expect(
+        cognitoAuth.authorizedFetch(
+          "http://localhost:8000/clinical/chat",
+          { method: "POST", body: "{}" },
+          {
+            cognitoConfig: { region: "ap-south-1", clientId: "client-123" },
+            tokens: refreshableSession,
+            onSessionExpired: directExpired,
+          }
+        )
+      ).rejects.toBeInstanceOf(cognitoAuth.AuthRefreshUnavailableError);
+      expect(directExpired).not.toHaveBeenCalled();
+      expect(cognitoAuth.loadStoredSession()).not.toBeNull();
+      sendSpy.mockRestore();
+    }
+  });
+
+  it("E4: chat path refresh throws NotAuthorizedException -> signs out once and shows session ended message", async () => {
+    const refreshableSession: cognitoAuth.AuthTokens = {
+      ...TEST_SESSION,
+      refreshToken: "rt-dead",
+      expiresAtMs: Date.now() + 900_000,
+    };
+    cognitoAuth.saveStoredSession(refreshableSession);
+
+    let resetCalls = 0;
+    const unsubscribe = useClinicalStore.subscribe((state, prevState) => {
+      if (
+        state.activeConversationId !== prevState.activeConversationId &&
+        state.activeConversationId === null
+      ) {
+        resetCalls += 1;
+      }
+    });
+
+    const sendSpy = vi
+      .spyOn(CognitoIdentityProviderClient.prototype, "send")
+      .mockImplementation(async () => {
+        const err = new Error("Refresh Token has been revoked");
+        err.name = "NotAuthorizedException";
+        throw err;
+      });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-e4",
+              email: "dr.e4@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-e4",
+                email: "dr.e4@hospital.in",
+                full_name: "Dr. E4",
+                nmc_registration_no: "KMC/2021/2004",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ detail: "Expired" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+    resetCalls = 0;
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Trigger NotAuthorizedException on chat" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Your session ended. Please sign in again.")
+      ).toBeInTheDocument();
+    });
+    expect(cognitoAuth.loadStoredSession()).toBeNull();
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(resetCalls).toBe(1);
+    unsubscribe();
+    sendSpy.mockRestore();
+  });
+
+  it("E5/E6: /me re-check signs out on 401 and stays signed in on 503", async () => {
+    for (const recheckStatus of [503, 401] as const) {
+      cleanup();
+      window.sessionStorage.clear();
+      window.localStorage.clear();
+      useClinicalStore.getState().resetWorkspace();
+      cognitoAuth.saveStoredSession(TEST_SESSION);
+
+      let meCalls = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+          if (url === "/config.json") {
+            return Promise.resolve({
+              ok: true,
+              json: async () => ({
+                apiUrl: "http://localhost:8000",
+                cognitoUserPoolId: "ap-south-1_test",
+                cognitoClientId: "client-123",
+                awsRegion: "ap-south-1",
+                environment: "local",
+              }),
+            });
+          }
+          if (url.endsWith("/me")) {
+            meCalls += 1;
+            if (meCalls === 1) {
+              return Promise.resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  sub: "doc-e56",
+                  email: "dr.e56@hospital.in",
+                  groups: ["VerifiedDoctor"],
+                  profile: {
+                    sub: "doc-e56",
+                    email: "dr.e56@hospital.in",
+                    full_name: "Dr. E56",
+                    nmc_registration_no: "KMC/2021/2056",
+                    state_medical_council: "Karnataka Medical Council",
+                    specialty: "General / Internal Medicine",
+                    verification_status: "VERIFIED",
+                  },
+                }),
+              });
+            }
+            return Promise.resolve(
+              new Response(JSON.stringify({ detail: "status check" }), {
+                status: recheckStatus,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          if (url.startsWith("http://localhost:8000/history")) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ conversations: [], next_token: null }),
+            });
+          }
+          if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "not_verified" }), {
+                status: 403,
+                headers: { "Content-Type": "application/json" },
+              })
+            );
+          }
+          return Promise.resolve({ ok: false, status: 404 });
+        })
+      );
+
+      render(<AuthWorkspace />);
+      await waitFor(() => {
+        expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+      });
+
+      fireEvent.change(screen.getByLabelText(/clinical question/i), {
+        target: { value: `Recheck status ${recheckStatus}` },
+      });
+      fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+      if (recheckStatus === 503) {
+        await waitFor(() => {
+          expect(
+            screen.getByText(
+              "Your doctor verification is not active. Please contact the DocPedia admin."
+            )
+          ).toBeInTheDocument();
+        });
+        expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+        expect(cognitoAuth.loadStoredSession()).not.toBeNull();
+      } else {
+        await waitFor(() => {
+          expect(
+            screen.getByText("Your session ended. Please sign in again.")
+          ).toBeInTheDocument();
+        });
+        expect(cognitoAuth.loadStoredSession()).toBeNull();
+      }
+    }
+  });
+
+  it("E7: calling session-ended handling twice in a row runs sign-out once", async () => {
+    const refreshableSession: cognitoAuth.AuthTokens = {
+      ...TEST_SESSION,
+      refreshToken: "rt-double",
+      expiresAtMs: Date.now() + 900_000,
+    };
+    cognitoAuth.saveStoredSession(refreshableSession);
+
+    let resetCount = 0;
+    const unsubscribe = useClinicalStore.subscribe((state, prevState) => {
+      if (state.doctorSub !== prevState.doctorSub && state.doctorSub === null) {
+        resetCount += 1;
+      }
+    });
+
+    const sendSpy = vi
+      .spyOn(CognitoIdentityProviderClient.prototype, "send")
+      .mockImplementation(async () => {
+        const err = new Error("Refresh Token has been revoked");
+        err.name = "NotAuthorizedException";
+        throw err;
+      });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "client-123",
+              awsRegion: "ap-south-1",
+              environment: "local",
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "doc-e7",
+              email: "dr.e7@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "doc-e7",
+                email: "dr.e7@hospital.in",
+                full_name: "Dr. E7",
+                nmc_registration_no: "KMC/2021/2007",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history") && (!init?.method || init.method === "GET")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: "550e8400-e29b-41d4-a716-446655440077",
+                  title: "Old chat",
+                  specialty: "General / Internal Medicine",
+                  created_at: "2026-12-09T10:00:00Z",
+                  updated_at: "2026-12-09T10:00:00Z",
+                  turn_count: 1,
+                  expires_at: 2_000_000_000,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ detail: "Expired" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        if (url.startsWith("http://localhost:8000/history") && init?.method === "DELETE") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ detail: "Expired" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByText("Old chat")).toBeInTheDocument();
+    });
+    resetCount = 0;
+
+    // Trigger two concurrent 401 flows (chat submit + delete history) so onSessionExpired fires twice
+    fireEvent.click(screen.getByRole("button", { name: /delete all my history/i }));
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Concurrent expiry check" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+    fireEvent.click(screen.getByRole("button", { name: /confirm delete all/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getAllByText("Your session ended. Please sign in again.")
+      ).toHaveLength(1);
+    });
+    expect(resetCount).toBe(1);
+    expect(cognitoAuth.loadStoredSession()).toBeNull();
+    unsubscribe();
+    sendSpy.mockRestore();
+  });
+
+  it("E8: calculators panel shows fixed generic text (no Unexpected token) when 200 reply is not JSON", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.endsWith("/clinical/calculators")) {
+          return Promise.resolve(
+            new Response("<html><body>Not JSON</body></html>", {
+              status: 200,
+              headers: { "Content-Type": "text/html" },
+            })
+          );
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<CalculatorsPanel apiUrl="http://localhost:8000" auth={TEST_SESSION.idToken} />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Something went wrong. Please try again.")
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByText(/unexpected token/i)).not.toBeInTheDocument();
   });
 });

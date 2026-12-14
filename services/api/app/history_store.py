@@ -57,7 +57,7 @@ _PATIENT_CONTEXT_PREFIX_RE = re.compile(
 _PATIENT_CONTEXT_DETECT_RE = re.compile(
     r"<\s*/?\s*patient[\s_\-]*context"
     r"|\bpatient[\s_\-]*context\s*[\]:=;>\-\u2013\u2014]"
-    r"|(?:[*_]*\[\s*[^\[\]:\n]*(?:\bpt|\bpatient|context\b|\bdetails\b)[^\[\]:\n]*:)",
+    r"|(?:[*_]*\[\s*[^\[\]:\n]*(?:\bpt(?:[\s_\-]*context)?\b|\bpatient|context\b|\bdetails\b)[^\[\]:\n]*:)",
     re.IGNORECASE,
 )
 

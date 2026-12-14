@@ -21,6 +21,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 
+import { ClinicalApiError } from "@/lib/clinical-api";
 import { loadRuntimeConfig, normalizeBaseUrl } from "@/lib/runtime-config";
 
 export interface HealthPayload {
@@ -39,7 +40,7 @@ export interface HealthPayload {
 }
 
 export const CLINICAL_DISCLAIMER_TEXT =
-  "Advisory Only (SR-6): DocPedia is a clinical decision-support and reference assistant " +
+  "Advisory Only (SR-6): DocPedia is a clinical reference assistant " +
   "for licensed medical professionals. All outputs are advisory only and do not replace " +
   "clinical judgment. The treating physician remains solely responsible for diagnosis, " +
   "prescribing, and patient management.";
@@ -65,7 +66,9 @@ export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
           ? normalizeBaseUrl(apiBaseUrl)
           : (await loadRuntimeConfig()).apiUrl;
       if (!targetBaseUrl) {
-        throw new Error("API endpoint is not configured in /config.json.");
+        setHealth(null);
+        setError("API endpoint is not configured in /config.json.");
+        return;
       }
       setResolvedBaseUrl(targetBaseUrl);
 
@@ -76,14 +79,14 @@ export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
       });
 
       if (!response.ok) {
-        throw new Error(`API returned HTTP ${response.status}`);
+        throw new Error("Status unavailable.");
       }
 
       const data = (await response.json()) as HealthPayload;
       setHealth(data);
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : "Unable to reach DocPedia API";
+        err instanceof ClinicalApiError ? err.message : "Status unavailable.";
       setHealth(null);
       setError(message);
     } finally {
@@ -101,7 +104,7 @@ export function ClinicalStatus({ apiBaseUrl }: ClinicalStatusProps) {
         <Alert variant="advisory">
           <ShieldAlert aria-hidden="true" />
           <AlertTitle id="sr6-disclaimer-heading">
-            Clinical Decision-Support Disclaimer (SR-6)
+            Clinical Reference Disclaimer (SR-6)
           </AlertTitle>
           <AlertDescription>
             <p>{CLINICAL_DISCLAIMER_TEXT}</p>

@@ -1922,3 +1922,97 @@ def test_f4_clinical_audit_event_rejects_unknown_reason_or_route_code(tmp_path: 
                 reason_code="client_disconnect",
                 route_code="unknown_route",  # type: ignore[arg-type]
             )
+
+
+def test_p0a_pt_boundary_regex_allows_medical_abbrevs_refuses_pt_context(tmp_path: Path) -> None:
+    api_client, stream_client, _, _, classify_q, _, _ = _seed_d041_apps(tmp_path)
+
+    must_refuse = (
+        "[Ptcontext: 60y]",
+        "[Pt: 60y]",
+        "[Pt context: 60y]",
+        "[Pt-context: x]",
+    )
+    for bad in must_refuse:
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r = client.post(path, json={"query": bad, "stream": stream_val})
+            assert r.status_code == 422, f"Expected 422 for {bad!r} on {path}"
+            assert r.json() == {"error": "patient_context_in_query"}
+    assert classify_q == []
+
+    must_allow = (
+        "[PTH target: CKD]",
+        "[PTU vs methimazole: pregnancy]",
+        "[Ptosis: causes]",
+    )
+    for ok_q in must_allow:
+        for client, path, stream_val in (
+            (api_client, "/clinical/chat", False),
+            (api_client, "/clinical/chat", True),
+            (stream_client, "/api/chat/stream", True),
+        ):
+            r_ok = client.post(path, json={"query": ok_q, "stream": stream_val})
+            assert r_ok.status_code == 200, f"Expected 200 for {ok_q!r} on {path}"
+
+
+def test_p0b_failing_gen_close_preserves_cancelled_error_and_records_one_aborted_row(
+    tmp_path: Path,
+    caplog: Any,
+) -> None:
+    import logging
+    import time
+
+    from app.auth import StreamAuditState, build_audited_sse_response
+
+    caplog.set_level(logging.WARNING)
+    repo = SqliteDoctorAuthRepository(str(tmp_path / "p0b.db"))
+    state = StreamAuditState()
+
+    def _failing_close_gen() -> Any:
+        try:
+            yield "event: token\ndata: {\"text\": \"First.\"}\n\n"
+            yield "event: token\ndata: {\"text\": \"Second.\"}\n\n"
+        finally:
+            raise RuntimeError("close_secret_detail")
+
+    resp = build_audited_sse_response(
+        gen=_failing_close_gen(),
+        state=state,
+        repo=repo,
+        sub="doc-p0b",
+        started_ms=time.perf_counter(),
+        route_code="chat_stream",
+    )
+
+    caught: dict[str, str] = {}
+
+    async def _run_cancel_during_iteration() -> None:
+        caught["expected_cls"] = anyio.get_cancelled_exc_class().__name__
+        chunk_yielded = anyio.Event()
+
+        async def _consume() -> None:
+            try:
+                async for _chunk in resp.body_iterator:
+                    chunk_yielded.set()
+                    await anyio.sleep(5)
+            except BaseException as exc:
+                caught["exc_type"] = type(exc).__name__
+                raise
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_consume)
+            await chunk_yielded.wait()
+            tg.cancel_scope.cancel()
+
+    anyio.run(_run_cancel_during_iteration)
+    assert caught["exc_type"] == caught["expected_cls"]
+    assert "stream_close_failed error=RuntimeError" in caplog.text
+    assert "close_secret_detail" not in caplog.text
+    events = repo.list_clinical_audit_events("doc-p0b")
+    assert [(e.event_type, e.reason_code, e.route_code) for e in events] == [
+        ("CLINICAL_STREAM_ABORTED", "client_disconnect", "chat_stream")
+    ]

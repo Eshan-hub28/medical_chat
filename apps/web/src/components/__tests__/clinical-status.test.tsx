@@ -30,7 +30,7 @@ describe("DocPedia Clinical Workspace Status Page", () => {
       },
       advisory_only: true,
       disclaimer:
-        "Advisory only (SR-6): DocPedia is a clinical decision-support and reference tool.",
+        "Advisory only (SR-6): DocPedia is a clinical reference tool.",
     };
 
     const fetchMock = vi.fn().mockImplementation((url: string) => {
@@ -63,7 +63,7 @@ describe("DocPedia Clinical Workspace Status Page", () => {
 
     // SR-6 advisory-only clinical disclaimer
     expect(
-      screen.getByText(/clinical decision-support disclaimer \(sr-6\)/i)
+      screen.getByText(/clinical reference disclaimer \(sr-6\)/i)
     ).toBeInTheDocument();
     expect(
       screen.getByText(/all outputs are advisory only and do not replace clinical judgment/i)
@@ -193,7 +193,7 @@ describe("DocPedia Clinical Workspace Status Page", () => {
       expect(screen.getByText(/backend api unreachable/i)).toBeInTheDocument();
     });
 
-    expect(screen.getByText(/connection refused/i)).toBeInTheDocument();
+    expect(screen.getByText(/status unavailable/i)).toBeInTheDocument();
   });
 
   it("does not fall back to localhost:8000 when served from a non-localhost domain", async () => {

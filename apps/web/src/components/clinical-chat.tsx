@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  LogOut,
   Printer,
   RefreshCw,
   Send,
@@ -26,7 +27,12 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { type ApiAuth, streamClinicalChat } from "@/lib/clinical-api";
+import {
+  type ApiAuth,
+  ClinicalApiError,
+  mapClinicalError,
+  streamClinicalChat,
+} from "@/lib/clinical-api";
 import { useClinicalStore } from "@/lib/clinical-store";
 import type {
   ChatMessage,
@@ -41,12 +47,13 @@ interface ClinicalChatProps {
   auth: ApiAuth;
   drugSafetyMode?: boolean;
   patientContextEnabled?: boolean;
+  onSignOut?: () => void;
 }
 
 const QUICK_PROMPTS = [
-  "First-line antihypertensive therapy in T2DM with albuminuria per ICMR vs KDIGO",
   "Metformin renal dosing thresholds and contraindications by eGFR",
-  "Acute upper GI bleeding initial stabilization and risk stratification",
+  "Atorvastatin interaction with clarithromycin",
+  "Amlodipine dosing in hepatic impairment",
 ];
 
 function resolveCitationTarget(
@@ -90,6 +97,30 @@ function linkifyCitations(text: string, citations?: CitationMetadata[]): string 
   );
 }
 
+const REMOVED_LABELS = new Set([
+  "[Removed: numeric statement without a cited source]",
+  "[Removed: dose statement without a cited source]",
+]);
+
+function childrenToText(children: React.ReactNode): string {
+  if (typeof children === "string" || typeof children === "number") {
+    return String(children);
+  }
+  if (Array.isArray(children)) {
+    return children.map(childrenToText).join("");
+  }
+  return "";
+}
+
+const REMOVED_NOTICE_PATTERN =
+  /(\[Removed: (?:numeric|dose) statement without a cited source\])(?!\()/g;
+
+function formatClinicalMarkdown(text: string, citations?: CitationMetadata[]): string {
+  return linkifyCitations(text, citations).replace(
+    REMOVED_NOTICE_PATTERN,
+    (_full, label: string) => `[${label}](#removed-uncited)`
+  );
+}
 function honestyBadgeLabel(flagType: HonestyFlagType): string {
   switch (flagType) {
     case "unsupported_claim":
@@ -140,12 +171,12 @@ export function ClinicalChat({
   auth,
   drugSafetyMode = false,
   patientContextEnabled = false,
+  onSignOut,
 }: ClinicalChatProps) {
   const [input, setInput] = useState(
     drugSafetyMode ? "/drug Check renal dosing & contraindications for " : ""
   );
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [downvoteTargetId, setDownvoteTargetId] = useState<string | null>(null);
 
@@ -156,6 +187,7 @@ export function ClinicalChat({
   const createConversation = useClinicalStore((s) => s.createConversation);
   const appendMessage = useClinicalStore((s) => s.appendMessage);
   const updateMessage = useClinicalStore((s) => s.updateMessage);
+  const focusAnswerCitations = useClinicalStore((s) => s.focusAnswerCitations);
   const truncateAfterMessage = useClinicalStore((s) => s.truncateAfterMessage);
   const setMessageFeedback = useClinicalStore((s) => s.setMessageFeedback);
   const selectCitation = useClinicalStore((s) => s.selectCitation);
@@ -171,7 +203,6 @@ export function ClinicalChat({
     const trimmed = queryText.trim();
     if (!trimmed || busy) return;
 
-    setError(null);
     setBusy(true);
 
     const priorHistory =
@@ -180,6 +211,8 @@ export function ClinicalChat({
         .filter(
           (m) =>
             !m.isStreaming &&
+            !m.failed &&
+            !m.isError &&
             m.content.trim().length > 0 &&
             !m.content.startsWith("Error: ")
         )
@@ -207,6 +240,8 @@ export function ClinicalChat({
 
     appendMessage(convId, userMsg);
     appendMessage(convId, placeholderAssistant);
+
+    let streamedCitations: CitationMetadata[] = [];
 
     try {
       await streamClinicalChat({
@@ -247,6 +282,7 @@ export function ClinicalChat({
             }));
           },
           onCitations: (citations) => {
+            streamedCitations = citations;
             updateMessage(convId, assistantMsgId, (prev) => ({
               ...prev,
               citations,
@@ -267,6 +303,7 @@ export function ClinicalChat({
               fallbackUsed: meta.fallback_used,
               truncated: Boolean(meta.truncated),
             }));
+            focusAnswerCitations(convId, assistantMsgId, trimmed, streamedCitations);
           },
         },
       });
@@ -274,14 +311,28 @@ export function ClinicalChat({
         ...prev,
         isStreaming: false,
       }));
+      focusAnswerCitations(convId, assistantMsgId, trimmed, streamedCitations);
     } catch (err) {
       const message =
-        err instanceof Error ? err.message : "Failed to complete clinical query";
-      setError(message);
+        err instanceof ClinicalApiError
+          ? err.message
+          : mapClinicalError(null).message;
+      const retryable = err instanceof ClinicalApiError ? err.retryable : false;
+      const requiresSignOut =
+        err instanceof ClinicalApiError && err.errorCode === "group_missing";
+      updateMessage(convId, userMsg.id, (prev) => ({
+        ...prev,
+        failed: true,
+      }));
       updateMessage(convId, assistantMsgId, (prev) => ({
         ...prev,
         isStreaming: false,
-        content: prev.content || `Error: ${message}`,
+        wakingElapsedSeconds: null,
+        isError: true,
+        failed: true,
+        retryable,
+        requiresSignOut,
+        content: message,
       }));
     } finally {
       setBusy(false);
@@ -309,6 +360,8 @@ export function ClinicalChat({
       .filter(
         (m) =>
           !m.isStreaming &&
+          !m.failed &&
+          !m.isError &&
           m.content.trim().length > 0 &&
           !m.content.startsWith("Error: ")
       )
@@ -363,7 +416,7 @@ export function ClinicalChat({
         </CardHeader>
 
         <CardContent className="flex flex-col gap-4">
-          {activeConversation?.loadedFromHistory ? (
+          {activeConversation?.loadedFromHistory && patientContextEnabled ? (
             <p className="rounded-md border border-border bg-muted/40 px-3 py-1.5 text-xs text-muted-foreground">
               Patient context is not saved in history.
             </p>
@@ -394,7 +447,7 @@ export function ClinicalChat({
             aria-live="polite"
             aria-label="Clinical conversation messages"
           >
-            {activeConversation?.messages.map((msg) =>
+            {activeConversation?.messages.map((msg, msgIdx) =>
               msg.role === "user" ? (
                 <div
                   key={msg.id}
@@ -405,6 +458,40 @@ export function ClinicalChat({
                   </p>
                   <p className="mt-1 whitespace-pre-wrap">{msg.content}</p>
                 </div>
+              ) : msg.isError ? (
+                <article
+                  key={msg.id}
+                  aria-label="Clinical request error"
+                  className="flex flex-col gap-3 rounded-lg border border-destructive/40 bg-destructive/5 p-4 text-sm text-destructive"
+                >
+                  <p>{msg.content}</p>
+                  {msg.requiresSignOut && onSignOut ? (
+                    <div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={onSignOut}
+                      >
+                        <LogOut className="size-3.5" aria-hidden="true" />
+                        <span>Sign out</span>
+                      </Button>
+                    </div>
+                  ) : msg.retryable ? (
+                    <div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void handleRegenerate(msg)}
+                      >
+                        <RefreshCw className="size-3.5" aria-hidden="true" />
+                        <span>Try again</span>
+                      </Button>
+                    </div>
+                  ) : null}
+                </article>
               ) : (
                 <article
                   key={msg.id}
@@ -422,10 +509,26 @@ export function ClinicalChat({
                     {msg.content ? (
                       <Markdown
                         urlTransform={(url) =>
-                          url.startsWith("#cite-") ? url : defaultUrlTransform(url)
+                          url.startsWith("#cite-") || url === "#removed-uncited"
+                            ? url
+                            : defaultUrlTransform(url)
                         }
                         components={{
                           a: ({ href, children }) => {
+                            if (href === "#removed-uncited") {
+                              const label = childrenToText(children);
+                              if (!REMOVED_LABELS.has(label)) {
+                                return <>{children}</>;
+                              }
+                              return (
+                                <span
+                                  data-testid="uncited-removed-badge"
+                                  className="mx-0.5 inline-flex items-center rounded border border-amber-400 bg-amber-100 px-1.5 py-0.5 text-xs font-medium text-amber-950"
+                                >
+                                  {children}
+                                </span>
+                              );
+                            }
                             if (href?.startsWith("#cite-")) {
                               const rawId = decodeURIComponent(href.slice(6));
                               const matched = resolveCitationTarget(
@@ -433,10 +536,22 @@ export function ClinicalChat({
                                 msg.citations
                               );
                               const targetId = matched?.chunk_id ?? rawId;
+                              const msgsList = activeConversation?.messages ?? [];
+                              const pairedQuestion =
+                                msgIdx > 0 && msgsList[msgIdx - 1]?.role === "user"
+                                  ? msgsList[msgIdx - 1].content
+                                  : undefined;
                               return (
                                 <button
                                   type="button"
-                                  onClick={() => selectCitation(targetId, msg.citations)}
+                                  onClick={() =>
+                                    selectCitation(
+                                      targetId,
+                                      msg.citations,
+                                      msg.id,
+                                      pairedQuestion
+                                    )
+                                  }
                                   aria-label={`Inspect citation ${targetId}`}
                                   className="mx-0.5 inline-flex items-center rounded border border-primary/40 bg-primary/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary hover:bg-primary/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                                 >
@@ -459,7 +574,7 @@ export function ClinicalChat({
                           },
                         }}
                       >
-                        {linkifyCitations(msg.content, msg.citations)}
+                        {formatClinicalMarkdown(msg.content, msg.citations)}
                       </Markdown>
                     ) : msg.isStreaming && msg.wakingElapsedSeconds != null ? (
                       <p className="text-xs font-medium text-amber-800">
@@ -486,6 +601,9 @@ export function ClinicalChat({
                     const { groups, dedupedItems } = groupHonestyFlags(
                       msg.honestyFlags
                     );
+                    const hasSentenceDetails =
+                      !msg.loadedFromHistory &&
+                      dedupedItems.some((flag) => Boolean(flag.sentence));
                     return (
                       <div
                         className="flex flex-col gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950"
@@ -497,7 +615,7 @@ export function ClinicalChat({
                             aria-hidden="true"
                           />
                           <span className="font-semibold">
-                            Honesty &amp; Grounding Checks ({dedupedItems.length}):
+                            Honesty &amp; Grounding Checks ({groups.length}):
                           </span>
                           {groups.map((grp) => (
                             <Badge key={grp.flagType} variant="warning">
@@ -506,24 +624,30 @@ export function ClinicalChat({
                             </Badge>
                           ))}
                         </div>
-                        <details className="text-xs">
-                          <summary className="cursor-pointer font-medium text-amber-900 select-none">
-                            Review flagged statement{dedupedItems.length > 1 ? "s" : ""} (
-                            {dedupedItems.length})
-                          </summary>
-                          <ul className="mt-2 list-disc space-y-1 pl-4">
-                            {dedupedItems.map((flag, i) => (
-                              <li key={`${flag.flag_type}-${i}`}>
-                                <span className="font-medium">
-                                  {honestyBadgeLabel(flag.flag_type)}:
-                                </span>{" "}
-                                {flag.sentence
-                                  ? `"${flag.sentence}" — ${flag.reason}`
-                                  : flag.reason}
-                              </li>
-                            ))}
-                          </ul>
-                        </details>
+                        {msg.loadedFromHistory ? (
+                          <p className="text-xs text-amber-900">
+                            Statement details are not kept in history.
+                          </p>
+                        ) : (
+                          <details className="text-xs">
+                            <summary className="cursor-pointer font-medium text-amber-900 select-none">
+                              Review flagged statement{dedupedItems.length > 1 ? "s" : ""} (
+                              {hasSentenceDetails ? dedupedItems.length : groups.length})
+                            </summary>
+                            <ul className="mt-2 list-disc space-y-1 pl-4">
+                              {dedupedItems.map((flag, i) => (
+                                <li key={`${flag.flag_type}-${i}`}>
+                                  <span className="font-medium">
+                                    {honestyBadgeLabel(flag.flag_type)}:
+                                  </span>{" "}
+                                  {flag.sentence
+                                    ? `"${flag.sentence}" — ${flag.reason}`
+                                    : flag.reason}
+                                </li>
+                              ))}
+                            </ul>
+                          </details>
+                        )}
                       </div>
                     );
                   })() : null}
@@ -643,13 +767,6 @@ export function ClinicalChat({
               )
             )}
           </div>
-
-          {error ? (
-            <Alert variant="destructive">
-              <AlertTitle>Clinical Request Failed</AlertTitle>
-              <AlertDescription>{error}</AlertDescription>
-            </Alert>
-          ) : null}
 
           <form onSubmit={handleSubmit} className="flex flex-col gap-2">
             <Label htmlFor="clinical-chat-input">

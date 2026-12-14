@@ -90,6 +90,11 @@ export interface ChatMessage {
   fallbackUsed?: boolean;
   truncated?: boolean;
   isStreaming?: boolean;
+  isError?: boolean;
+  failed?: boolean;
+  retryable?: boolean;
+  requiresSignOut?: boolean;
+  loadedFromHistory?: boolean;
   wakingElapsedSeconds?: number | null;
   feedback?: MessageFeedback | null;
 }
@@ -102,6 +107,7 @@ export interface Conversation {
   messages: ChatMessage[];
   messagesLoaded?: boolean;
   loadedFromHistory?: boolean;
+  isAutoSeeded?: boolean;
   turnCount?: number;
 }
 

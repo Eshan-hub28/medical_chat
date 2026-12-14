@@ -67,8 +67,6 @@ interface WorkspaceShellProps {
 const STARTER_SOURCES = [
   { name: "openFDA", scope: "Drug labels & safety" },
   { name: "DailyMed", scope: "Structured SPL labels" },
-  { name: "ICMR PDFs", scope: "India clinical guidelines" },
-  { name: "WHO IRIS", scope: "Global guidelines" },
 ];
 
 function statusBadgeMeta(status: VerificationStatus) {
@@ -172,7 +170,7 @@ export function WorkspaceShell({
                 <Badge variant="secondary">Phase 1 · Clinical Workspace</Badge>
               </div>
               <p className="text-xs text-muted-foreground">
-                Doctor-Only Clinical Decision Support Workspace
+                Doctor-Only Clinical Reference Workspace
               </p>
             </div>
           </div>
@@ -409,10 +407,14 @@ export function WorkspaceShell({
                 >
                   {conversations.map((conv) => {
                     const selected = conv.id === activeConversationId;
-                    const countLabel =
+                    const questionCount =
                       conv.messages.length > 0
-                        ? `${conv.messages.length} msgs`
-                        : `${conv.turnCount ?? 0} turns`;
+                        ? conv.messages.filter((m) => m.role === "user").length
+                        : (conv.turnCount ?? 0);
+                    const countLabel =
+                      questionCount === 1
+                        ? "1 question"
+                        : `${questionCount} questions`;
                     const isConfirming = confirmDeleteConvId === conv.id;
                     return (
                       <li key={conv.id} className="flex flex-col gap-1">
@@ -567,6 +569,9 @@ export function WorkspaceShell({
           <Card className="p-4">
             <CardHeader>
               <CardTitle className="text-sm">Starter Knowledge Corpus</CardTitle>
+              <CardDescription className="text-xs">
+                Development library - licence review pending
+              </CardDescription>
             </CardHeader>
             <CardContent>
               <ul className="flex flex-col gap-2 text-xs">
@@ -598,7 +603,7 @@ export function WorkspaceShell({
                 : "Clinical Workspace & Doctor Verification"}
             </h1>
             <p className="text-sm text-muted-foreground">
-              Doctor-only clinical decision support secured with mandatory TOTP MFA,
+              Doctor-only clinical reference secured with mandatory TOTP MFA,
               15-minute idle sessions, and NMC / State Medical Council credential
               verification (SR-11).
             </p>

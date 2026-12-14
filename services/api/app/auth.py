@@ -177,7 +177,13 @@ def build_audited_sse_response(
         try:
             close_fn = getattr(gen, "close", None)
             if callable(close_fn):
-                close_fn()
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.warning(
+                        "stream_close_failed error=%s",
+                        type(exc).__name__,
+                    )
         finally:
             reason_to_audit: ClinicalAuditReasonCode | None = None
             with audit_lock:

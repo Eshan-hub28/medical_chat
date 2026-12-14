@@ -1,4 +1,5 @@
 import {
+  AuthRefreshUnavailableError,
   authorizedFetch,
   type AuthorizedFetchOptions,
   type CognitoSessionContext,
@@ -113,38 +114,134 @@ function jsonContentHeaders(): Record<string, string> {
   return { "Content-Type": "application/json" };
 }
 
-async function formatHttpError(res: Response, fallbackPrefix: string): Promise<string> {
-  const errBody = await res.json().catch(() => null);
-  if (res.status === 422 && errBody?.error === "patient_context_in_query") {
-    return "Patient details can't be sent to DocPedia yet. Remove the patient-context text and ask again.";
+export class ClinicalApiError extends Error {
+  errorCode: string | null;
+  status?: number;
+  retryable: boolean;
+
+  constructor(
+    message: string,
+    options?: {
+      errorCode?: string | null;
+      status?: number;
+      retryable?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = "ClinicalApiError";
+    this.errorCode = options?.errorCode ?? null;
+    this.status = options?.status;
+    this.retryable = Boolean(options?.retryable);
   }
-  if (res.status === 403 && errBody?.error === "group_missing") {
-    return "Your approval is recorded. Please sign out and sign in again.";
+}
+
+export function mapClinicalError(
+  errorCode: string | null,
+  statusCode?: number
+): { message: string; retryable: boolean } {
+  if (
+    statusCode === 503 ||
+    errorCode === "db_waking" ||
+    errorCode === "knowledge_base_waking"
+  ) {
+    return {
+      message: "DocPedia is starting up. Please try again in about 20 seconds.",
+      retryable: true,
+    };
   }
-  if (res.status === 403 && errBody?.error === "not_verified") {
-    const st = typeof errBody.status === "string" ? errBody.status : "UNVERIFIED";
-    return `Clinical tools require VERIFIED status (current: ${st}).`;
+  if (
+    errorCode === "patient_context_in_query" ||
+    errorCode === "patient_context_disabled"
+  ) {
+    return {
+      message:
+        "Patient details can't be sent to DocPedia yet. Remove the patient-context text and ask again.",
+      retryable: false,
+    };
   }
-  if (errBody && typeof errBody.detail === "string") {
-    return errBody.detail;
+  if (errorCode === "invalid_history") {
+    return {
+      message:
+        "Something was wrong with this conversation. Start a new chat and ask again.",
+      retryable: false,
+    };
   }
-  if (errBody && Array.isArray(errBody.detail)) {
-    return errBody.detail
-      .map((item: { msg?: string; loc?: unknown[] }) =>
-        `${Array.isArray(item.loc) ? item.loc.join(".") : "field"}: ${item.msg ?? "invalid"}`
-      )
-      .join("; ");
+  if (errorCode === "group_missing") {
+    return {
+      message:
+        "Your verification was updated. Please sign out and sign in again. If this keeps happening, contact the DocPedia admin.",
+      retryable: false,
+    };
   }
-  return `${fallbackPrefix} (${res.status})`;
+  if (errorCode === "not_verified") {
+    return {
+      message:
+        "Your doctor verification is not active. Please contact the DocPedia admin.",
+      retryable: false,
+    };
+  }
+  return {
+    message: "Something went wrong. Please try again.",
+    retryable: errorCode === "network_error",
+  };
+}
+
+async function buildClinicalHttpError(
+  res: Response,
+  auth?: ApiAuth
+): Promise<ClinicalApiError> {
+  const errBody = (await res.json().catch(() => null)) as { error?: unknown } | null;
+  const code = typeof errBody?.error === "string" ? errBody.error : null;
+
+  if (
+    res.status === 403 &&
+    (code === "not_verified" || code === "group_missing") &&
+    typeof auth === "object" &&
+    auth !== null
+  ) {
+    void auth.onVerificationInactive?.();
+  }
+
+  const mapped = mapClinicalError(code, res.status);
+  return new ClinicalApiError(mapped.message, {
+    errorCode: code,
+    status: res.status,
+    retryable: mapped.retryable,
+  });
+}
+
+function mapAuthorizedFetchError(err: unknown): ClinicalApiError {
+  if (err instanceof AuthRefreshUnavailableError) {
+    return new ClinicalApiError(mapClinicalError("network_error").message, {
+      errorCode: "network_error",
+      retryable: true,
+    });
+  }
+  if (err instanceof Error && err.name === "NotAuthorizedException") {
+    return new ClinicalApiError(mapClinicalError(null).message, {
+      errorCode: "unauthorized",
+      status: 401,
+      retryable: false,
+    });
+  }
+  return new ClinicalApiError(mapClinicalError("network_error").message, {
+    errorCode: "network_error",
+    retryable: true,
+  });
 }
 
 export async function fetchCalculators(
   apiUrl: string,
   auth: ApiAuth
 ): Promise<CalculatorInfo[]> {
-  const res = await authorizedFetch(`${apiUrl}/clinical/calculators`, {}, auth);
+  let res: Response;
+  try {
+    res = await authorizedFetch(`${apiUrl}/clinical/calculators`, {}, auth);
+  } catch (err) {
+    throw mapAuthorizedFetchError(err);
+  }
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Failed to load calculators"));
+    throw await buildClinicalHttpError(res, auth);
   }
   return (await res.json()) as CalculatorInfo[];
 }
@@ -155,17 +252,22 @@ export async function executeCalculator(
   calculatorId: string,
   payload: Record<string, unknown>
 ): Promise<CalculatorOutput> {
-  const res = await authorizedFetch(
-    `${apiUrl}/clinical/calculators/${calculatorId}`,
-    {
-      method: "POST",
-      headers: jsonContentHeaders(),
-      body: JSON.stringify(payload),
-    },
-    auth
-  );
+  let res: Response;
+  try {
+    res = await authorizedFetch(
+      `${apiUrl}/clinical/calculators/${calculatorId}`,
+      {
+        method: "POST",
+        headers: jsonContentHeaders(),
+        body: JSON.stringify(payload),
+      },
+      auth
+    );
+  } catch (err) {
+    throw mapAuthorizedFetchError(err);
+  }
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Calculation failed"));
+    throw await buildClinicalHttpError(res, auth);
   }
   return (await res.json()) as CalculatorOutput;
 }
@@ -178,7 +280,9 @@ export async function fetchDoctorQueue(
   const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
   const res = await authorizedFetch(`${apiUrl}/admin/doctors${qs}`, {}, auth);
   if (!res.ok) {
-    throw new Error(`Failed to load doctor queue (${res.status})`);
+    throw new ClinicalApiError("Could not load the request.", {
+      status: res.status,
+    });
   }
   return (await res.json()) as ReviewerDoctorProfile[];
 }
@@ -203,18 +307,23 @@ export async function submitDoctorDecision(
     auth
   );
   if (!res.ok) {
-    const errBody = await res.json().catch(() => null);
-    throw new Error(
-      (errBody && typeof errBody.detail === "string" && errBody.detail) ||
-        `Failed to submit decision (${res.status})`
-    );
+    throw new ClinicalApiError("Could not update the request.", {
+      status: res.status,
+    });
   }
   return (await res.json()) as ReviewerDoctorProfile;
 }
 
-class StreamTerminalError extends Error {
-  constructor(message: string) {
-    super(message);
+class StreamTerminalError extends ClinicalApiError {
+  constructor(
+    message: string,
+    options?: {
+      errorCode?: string | null;
+      status?: number;
+      retryable?: boolean;
+    }
+  ) {
+    super(message, options);
     this.name = "StreamTerminalError";
   }
 }
@@ -242,12 +351,18 @@ function dispatchSseBlock(block: string, cb: StreamCallbacks): void {
         });
       }
       break;
-    case "error":
-      throw new StreamTerminalError(
-        data?.error === "knowledge_base_waking"
-          ? "Knowledge base is still waking up. Please retry in a few seconds."
-          : String(data?.error ?? "Clinical stream failed")
+    case "error": {
+      const code = typeof data?.error === "string" ? data.error : null;
+      const mapped = mapClinicalError(
+        code,
+        code === "knowledge_base_waking" ? 503 : undefined
       );
+      throw new StreamTerminalError(mapped.message, {
+        errorCode: code,
+        status: code === "knowledge_base_waking" ? 503 : undefined,
+        retryable: mapped.retryable,
+      });
+    }
     case "red_flag":
       cb.onRedFlag?.(data as RedFlagAlert);
       break;
@@ -345,17 +460,22 @@ export async function streamClinicalChat(params: {
     });
 
   const runJsonFallback = async () => {
-    const fallbackRes = await authorizedFetch(
-      `${params.apiUrl}/clinical/chat`,
-      {
-        method: "POST",
-        headers: jsonContentHeaders(),
-        body: requestBody(false),
-      },
-      params.auth
-    );
+    let fallbackRes: Response;
+    try {
+      fallbackRes = await authorizedFetch(
+        `${params.apiUrl}/clinical/chat`,
+        {
+          method: "POST",
+          headers: jsonContentHeaders(),
+          body: requestBody(false),
+        },
+        params.auth
+      );
+    } catch (err) {
+      throw mapAuthorizedFetchError(err);
+    }
     if (!fallbackRes.ok) {
-      throw new Error(await formatHttpError(fallbackRes, "Clinical chat request failed"));
+      throw await buildClinicalHttpError(fallbackRes, params.auth);
     }
     const payload = (await fallbackRes.json()) as OrchestratorResponse;
     applyJsonResponse(payload, params.callbacks, true);
@@ -384,13 +504,19 @@ export async function streamClinicalChat(params: {
       params.auth,
       streamAuthOptions
     );
-  } catch {
+  } catch (err) {
+    if (
+      err instanceof AuthRefreshUnavailableError ||
+      (err instanceof Error && err.name === "NotAuthorizedException")
+    ) {
+      throw mapAuthorizedFetchError(err);
+    }
     await runJsonFallback();
     return;
   }
 
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Clinical chat failed"));
+    throw await buildClinicalHttpError(res, params.auth);
   }
 
   const contentType = res.headers.get("content-type") ?? "";
@@ -450,9 +576,14 @@ export async function listChatHistory(
   if (nextToken) {
     params.set("next_token", nextToken);
   }
-  const res = await authorizedFetch(`${apiUrl}/history?${params.toString()}`, {}, auth);
+  let res: Response;
+  try {
+    res = await authorizedFetch(`${apiUrl}/history?${params.toString()}`, {}, auth);
+  } catch (err) {
+    throw mapAuthorizedFetchError(err);
+  }
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Failed to load chat history"));
+    throw await buildClinicalHttpError(res, auth);
   }
   return (await res.json()) as HistoryListResponse;
 }
@@ -462,13 +593,18 @@ export async function getChatHistoryDetail(
   auth: ApiAuth,
   convId: string
 ): Promise<HistoryConversationDetailResponse> {
-  const res = await authorizedFetch(
-    `${apiUrl}/history/${encodeURIComponent(convId)}`,
-    {},
-    auth
-  );
+  let res: Response;
+  try {
+    res = await authorizedFetch(
+      `${apiUrl}/history/${encodeURIComponent(convId)}`,
+      {},
+      auth
+    );
+  } catch (err) {
+    throw mapAuthorizedFetchError(err);
+  }
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Failed to load conversation"));
+    throw await buildClinicalHttpError(res, auth);
   }
   return (await res.json()) as HistoryConversationDetailResponse;
 }
@@ -478,13 +614,18 @@ export async function deleteChatHistoryConversation(
   auth: ApiAuth,
   convId: string
 ): Promise<HistoryDeleteResponse> {
-  const res = await authorizedFetch(
-    `${apiUrl}/history/${encodeURIComponent(convId)}`,
-    { method: "DELETE" },
-    auth
-  );
+  let res: Response;
+  try {
+    res = await authorizedFetch(
+      `${apiUrl}/history/${encodeURIComponent(convId)}`,
+      { method: "DELETE" },
+      auth
+    );
+  } catch (err) {
+    throw mapAuthorizedFetchError(err);
+  }
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Failed to delete conversation"));
+    throw await buildClinicalHttpError(res, auth);
   }
   return (await res.json()) as HistoryDeleteResponse;
 }
@@ -493,13 +634,18 @@ export async function deleteAllChatHistory(
   apiUrl: string,
   auth: ApiAuth
 ): Promise<HistoryDeleteResponse> {
-  const res = await authorizedFetch(
-    `${apiUrl}/history`,
-    { method: "DELETE" },
-    auth
-  );
+  let res: Response;
+  try {
+    res = await authorizedFetch(
+      `${apiUrl}/history`,
+      { method: "DELETE" },
+      auth
+    );
+  } catch (err) {
+    throw mapAuthorizedFetchError(err);
+  }
   if (!res.ok) {
-    throw new Error(await formatHttpError(res, "Failed to delete chat history"));
+    throw await buildClinicalHttpError(res, auth);
   }
   return (await res.json()) as HistoryDeleteResponse;
 }

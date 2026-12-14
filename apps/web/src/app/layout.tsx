@@ -2,9 +2,12 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "DocPedia — Doctor-Only Clinical Decision Support",
+  title: "DocPedia — Doctor-Only Clinical Reference",
   description:
-    "Advisory-only clinical reference and decision-support workspace for licensed medical professionals.",
+    "Advisory-only clinical reference workspace for licensed medical professionals.",
+  icons: {
+    icon: "/favicon.svg",
+  },
 };
 
 export default function RootLayout({

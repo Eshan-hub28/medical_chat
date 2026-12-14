@@ -11,6 +11,13 @@ import {
   VerifySoftwareTokenCommand,
 } from "@aws-sdk/client-cognito-identity-provider";
 
+export class AuthRefreshUnavailableError extends Error {
+  constructor(message = "Session refresh temporarily unavailable") {
+    super(message);
+    this.name = "AuthRefreshUnavailableError";
+  }
+}
+
 export interface AuthTokens {
   idToken: string;
   accessToken: string;
@@ -51,6 +58,8 @@ export interface CognitoSessionContext {
   cognitoConfig: CognitoAuthConfig | null;
   tokens: AuthTokens | null;
   onTokensRefreshed?: (nextTokens: AuthTokens) => void;
+  onSessionExpired?: () => void;
+  onVerificationInactive?: () => Promise<void> | void;
 }
 
 const SESSION_STORAGE_KEY = "docpedia_auth_session_v1";
@@ -464,7 +473,17 @@ export async function authorizedFetch(
     return fetch(url, { ...init, body: preparedBody, headers: buildHeaders(auth) });
   }
 
-  const activeTokens = await ensureFreshTokens(auth);
+  let activeTokens: AuthTokens | null;
+  try {
+    activeTokens = await ensureFreshTokens(auth);
+  } catch (err) {
+    if (err instanceof Error && err.name === "NotAuthorizedException") {
+      saveStoredSession(null);
+      auth.onSessionExpired?.();
+      throw err;
+    }
+    throw new AuthRefreshUnavailableError();
+  }
   if (!activeTokens) {
     throw new Error("No authenticated session available");
   }
@@ -491,15 +510,35 @@ export async function authorizedFetch(
         true
       );
       if (refreshed) {
-        return fetch(url, {
+        const retried = await fetch(url, {
           ...init,
           body: preparedBody,
           headers: buildHeaders(refreshed.idToken),
         });
+        if (retried.status === 401) {
+          saveStoredSession(null);
+          auth.onSessionExpired?.();
+        }
+        return retried;
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof Error && err.name === "NotAuthorizedException") {
+        if (res.status === 401 || shouldRefreshForGroup) {
+          saveStoredSession(null);
+          auth.onSessionExpired?.();
+        }
+        throw err;
+      }
+      if (res.status === 401) {
+        throw new AuthRefreshUnavailableError();
+      }
       return res;
     }
+  }
+
+  if (res.status === 401) {
+    saveStoredSession(null);
+    auth.onSessionExpired?.();
   }
 
   return res;

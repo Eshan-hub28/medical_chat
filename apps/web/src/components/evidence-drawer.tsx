@@ -28,7 +28,18 @@ function tierVariant(tier: number) {
 export function EvidenceDrawer() {
   const activeCitations = useClinicalStore((s) => s.activeCitations);
   const selectedCitationId = useClinicalStore((s) => s.selectedCitationId);
+  const activeCitationMessageId = useClinicalStore((s) => s.activeCitationMessageId);
+  const activeCitationQuestion = useClinicalStore((s) => s.activeCitationQuestion);
   const selectCitation = useClinicalStore((s) => s.selectCitation);
+
+  const truncatedQuestion =
+    activeCitationQuestion && activeCitationQuestion.length > 60
+      ? `${activeCitationQuestion.slice(0, 60)}…`
+      : activeCitationQuestion;
+  const headerSubtitle =
+    activeCitationMessageId && truncatedQuestion
+      ? `Citations for: ${truncatedQuestion}`
+      : "Click any inline [chunk_id] citation pill to inspect the exact source passage.";
 
   return (
     <div className="flex flex-col gap-4">
@@ -43,15 +54,14 @@ export function EvidenceDrawer() {
               <Badge variant="secondary">{activeCitations.length} sources</Badge>
             ) : null}
           </div>
-          <CardDescription className="text-xs">
-            Click any inline [chunk_id] citation pill to inspect the exact source passage.
-          </CardDescription>
+          <CardDescription className="text-xs">{headerSubtitle}</CardDescription>
         </CardHeader>
         <CardContent>
           {activeCitations.length === 0 ? (
             <p className="rounded-md border border-dashed border-border bg-muted/30 p-3 text-xs text-muted-foreground">
-              No citations loaded yet. Ask a clinical question or select a conversation with
-              cited passages to inspect guideline metadata and freshness status.
+              {activeCitationMessageId !== null
+                ? "This answer has no citations."
+                : "No citations loaded yet. Ask a clinical question or select a conversation with cited passages to inspect guideline metadata and freshness status."}
             </p>
           ) : (
             <ul className="flex flex-col gap-3" aria-label="Retrieved evidence passages">
@@ -116,7 +126,7 @@ export function EvidenceDrawer() {
                         <span>
                           Licence:{" "}
                           <strong className="text-foreground">
-                            {citation.license || "Verified Corpus"}
+                            {citation.license?.trim() || "not yet cleared"}
                           </strong>
                         </span>
                         {citation.source_url ? (

@@ -71,7 +71,8 @@ function normalizeSpecialty(raw: string): ClinicalSpecialty {
 }
 
 function makeConversation(
-  specialty: ClinicalSpecialty = "General / Internal Medicine"
+  specialty: ClinicalSpecialty = "General / Internal Medicine",
+  options?: { isAutoSeeded?: boolean }
 ): Conversation {
   return {
     id: generateConversationUuid(),
@@ -80,6 +81,7 @@ function makeConversation(
     updatedAt: new Date().toISOString(),
     messages: [],
     messagesLoaded: true,
+    isAutoSeeded: options?.isAutoSeeded,
     turnCount: 0,
   };
 }
@@ -108,17 +110,41 @@ function toHistoryFlags(codes: string[]): HonestyFlag[] {
     "guideline_origin_mismatch",
     "uncited_dose_removed",
   ]);
-  return codes
-    .filter((code): code is HonestyFlagType => valid.has(code as HonestyFlagType))
-    .map((flagType) => ({
-      flag_type: flagType,
-      sentence_index: null,
-      sentence: "",
-      reason: `Recorded guardrail code: ${flagType}`,
-      cited_chunk_ids: [],
-      conflicting_regions: [],
-      conflicting_sources: [],
-    }));
+  const distinct = Array.from(
+    new Set(
+      codes.filter((code): code is HonestyFlagType =>
+        valid.has(code as HonestyFlagType)
+      )
+    )
+  );
+  return distinct.map((flagType) => ({
+    flag_type: flagType,
+    sentence_index: null,
+    sentence: "",
+    reason: `Recorded guardrail code: ${flagType}`,
+    cited_chunk_ids: [],
+    conflicting_regions: [],
+    conflicting_sources: [],
+  }));
+}
+
+function getLatestAnswerFocus(messages: ChatMessage[]): {
+  messageId: string | null;
+  question: string | null;
+  citations: CitationMetadata[];
+} {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg.role === "assistant" && !msg.isError && !msg.isStreaming) {
+      const prevUser = i > 0 && messages[i - 1]?.role === "user" ? messages[i - 1] : null;
+      return {
+        messageId: msg.id,
+        question: prevUser?.content ?? null,
+        citations: msg.citations ?? [],
+      };
+    }
+  }
+  return { messageId: null, question: null, citations: [] };
 }
 
 interface ClinicalWorkspaceState {
@@ -131,6 +157,9 @@ interface ClinicalWorkspaceState {
   historyNextToken: string | null;
   selectedCitationId: string | null;
   activeCitations: CitationMetadata[];
+  activeCitationMessageId: string | null;
+  activeCitationQuestion: string | null;
+  citationPinnedByClick: boolean;
 
   initForDoctor: (sub: string) => void;
   setConversationsFromHistory: (
@@ -155,6 +184,12 @@ interface ClinicalWorkspaceState {
     messageId: string,
     updater: (prev: ChatMessage) => ChatMessage
   ) => void;
+  focusAnswerCitations: (
+    conversationId: string,
+    messageId: string,
+    question: string,
+    citations?: CitationMetadata[]
+  ) => void;
   truncateAfterMessage: (conversationId: string, messageId: string) => void;
   setMessageFeedback: (
     conversationId: string,
@@ -162,7 +197,12 @@ interface ClinicalWorkspaceState {
     feedback: MessageFeedback
   ) => void;
 
-  selectCitation: (chunkId: string | null, citations?: CitationMetadata[]) => void;
+  selectCitation: (
+    chunkId: string | null,
+    citations?: CitationMetadata[],
+    messageId?: string,
+    question?: string
+  ) => void;
   resetWorkspace: () => void;
 }
 
@@ -176,13 +216,16 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
   historyNextToken: null,
   selectedCitationId: null,
   activeCitations: [],
+  activeCitationMessageId: null,
+  activeCitationQuestion: null,
+  citationPinnedByClick: false,
 
   initForDoctor: (sub: string) => {
     purgeLegacyChatLocalStorage();
     if (get().doctorSub === sub && get().conversations.length > 0) {
       return;
     }
-    const fresh = makeConversation(get().specialty);
+    const fresh = makeConversation(get().specialty, { isAutoSeeded: true });
     set({
       doctorSub: sub,
       conversations: [fresh],
@@ -190,6 +233,9 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
       historyNextToken: null,
       activeCitations: [],
       selectedCitationId: null,
+      activeCitationMessageId: null,
+      activeCitationQuestion: null,
+      citationPinnedByClick: false,
     });
   },
 
@@ -211,11 +257,13 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
           messages: existing?.messages ?? [],
           messagesLoaded: existing?.messagesLoaded ?? false,
           loadedFromHistory: existing?.loadedFromHistory ?? true,
+          isAutoSeeded: false,
           turnCount: hdr.turn_count,
         };
       });
 
       let finalList: Conversation[];
+      let nextActive: string | null;
       if (options?.append) {
         const merged = [...state.conversations];
         for (const item of serverConversations) {
@@ -224,18 +272,32 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
           }
         }
         finalList = merged;
+        nextActive =
+          finalList.find((c) => c.id === state.activeConversationId)?.id ??
+          finalList[0]?.id ??
+          null;
       } else {
-        const keepDraft =
+        const hasServerHistory = serverConversations.length > 0;
+        const keepActiveLocal =
           activeLocal &&
-          activeLocal.messages.length === 0 &&
-          !headers.some((h) => h.conv_id === activeLocal.id)
+          !headers.some((h) => h.conv_id === activeLocal.id) &&
+          (activeLocal.messages.length > 0 || !activeLocal.isAutoSeeded || !hasServerHistory)
             ? [activeLocal]
             : [];
-        const merged = [...keepDraft, ...serverConversations];
-        finalList = merged.length > 0 ? merged : [makeConversation(state.specialty)];
+        const merged = [...keepActiveLocal, ...serverConversations];
+        finalList =
+          merged.length > 0
+            ? merged
+            : [makeConversation(state.specialty, { isAutoSeeded: true })];
+        if (hasServerHistory && activeLocal?.isAutoSeeded && activeLocal.messages.length === 0) {
+          nextActive = null;
+        } else {
+          nextActive =
+            finalList.find((c) => c.id === state.activeConversationId)?.id ??
+            finalList[0]?.id ??
+            null;
+        }
       }
-      const nextActive =
-        finalList.find((c) => c.id === state.activeConversationId)?.id ?? finalList[0].id;
       return {
         conversations: finalList,
         activeConversationId: nextActive,
@@ -252,6 +314,7 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
           role: "user",
           content: turn.question_text,
           createdAt: turn.created_at,
+          loadedFromHistory: true,
         });
         messages.push({
           id: `${turn.turn_id}-a`,
@@ -272,6 +335,7 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
           fallbackUsed: turn.fallback_used,
           truncated: turn.truncated,
           isStreaming: false,
+          loadedFromHistory: true,
         });
       }
 
@@ -283,20 +347,22 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
         messages,
         messagesLoaded: true,
         loadedFromHistory: true,
+        isAutoSeeded: false,
         turnCount: detail.conversation.turn_count,
       };
       const found = state.conversations.some((c) => c.id === convObj.id);
       const conversations = found
         ? state.conversations.map((c) => (c.id === convObj.id ? convObj : c))
         : [convObj, ...state.conversations];
-      const lastAssistantWithCitations = [...messages]
-        .reverse()
-        .find((m) => m.role === "assistant" && (m.citations?.length ?? 0) > 0);
+      const focus = getLatestAnswerFocus(messages);
       return {
         conversations,
         activeConversationId: convObj.id,
         specialty: convObj.specialty,
-        activeCitations: lastAssistantWithCitations?.citations ?? [],
+        activeCitations: focus.citations,
+        activeCitationMessageId: focus.messageId,
+        activeCitationQuestion: focus.question,
+        citationPinnedByClick: false,
         selectedCitationId: null,
       };
     }),
@@ -304,31 +370,44 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
   removeConversation: (id: string) =>
     set((state) => {
       const remaining = state.conversations.filter((c) => c.id !== id);
-      const nextList = remaining.length > 0 ? remaining : [makeConversation(state.specialty)];
+      const nextList =
+        remaining.length > 0
+          ? remaining
+          : [makeConversation(state.specialty, { isAutoSeeded: true })];
       const nextActive =
-        state.activeConversationId === id ? nextList[0].id : state.activeConversationId;
+        state.activeConversationId === id
+          ? remaining.length > 0 && remaining[0].messagesLoaded
+            ? remaining[0].id
+            : remaining.length === 0
+              ? nextList[0].id
+              : null
+          : state.activeConversationId;
       const activeConv = nextList.find((c) => c.id === nextActive);
-      const lastAssistantWithCitations = activeConv
-        ? [...activeConv.messages]
-            .reverse()
-            .find((m) => m.role === "assistant" && (m.citations?.length ?? 0) > 0)
-        : undefined;
+      const focus = activeConv
+        ? getLatestAnswerFocus(activeConv.messages)
+        : { messageId: null, question: null, citations: [] };
       return {
         conversations: nextList,
         activeConversationId: nextActive,
-        activeCitations: lastAssistantWithCitations?.citations ?? [],
+        activeCitations: focus.citations,
+        activeCitationMessageId: focus.messageId,
+        activeCitationQuestion: focus.question,
+        citationPinnedByClick: false,
         selectedCitationId: null,
       };
     }),
 
   clearAllConversations: () =>
     set((state) => {
-      const fresh = makeConversation(state.specialty);
+      const fresh = makeConversation(state.specialty, { isAutoSeeded: true });
       return {
         conversations: [fresh],
         activeConversationId: fresh.id,
         historyNextToken: null,
         activeCitations: [],
+        activeCitationMessageId: null,
+        activeCitationQuestion: null,
+        citationPinnedByClick: false,
         selectedCitationId: null,
       };
     }),
@@ -354,12 +433,15 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
     }),
 
   createConversation: () => {
-    const conv = makeConversation(get().specialty);
+    const conv = makeConversation(get().specialty, { isAutoSeeded: false });
     set((state) => ({
-      conversations: [conv, ...state.conversations],
+      conversations: [conv, ...state.conversations.filter((c) => !(c.isAutoSeeded && c.messages.length === 0))],
       activeConversationId: conv.id,
       activeModule: "chat",
       activeCitations: [],
+      activeCitationMessageId: null,
+      activeCitationQuestion: null,
+      citationPinnedByClick: false,
       selectedCitationId: null,
     }));
     return conv.id;
@@ -371,14 +453,15 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
       if (!conv) {
         return state;
       }
-      const lastAssistantWithCitations = [...conv.messages]
-        .reverse()
-        .find((m) => m.role === "assistant" && (m.citations?.length ?? 0) > 0);
+      const focus = getLatestAnswerFocus(conv.messages);
       return {
         activeConversationId: conv.id,
         specialty: conv.specialty,
         activeModule: "chat",
-        activeCitations: lastAssistantWithCitations?.citations ?? [],
+        activeCitations: focus.citations,
+        activeCitationMessageId: focus.messageId,
+        activeCitationQuestion: focus.question,
+        citationPinnedByClick: false,
         selectedCitationId: null,
       };
     }),
@@ -398,34 +481,41 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
           updatedAt: msg.createdAt,
           messages: nextMessages,
           messagesLoaded: true,
+          isAutoSeeded: false,
         };
       });
       return {
         conversations,
-        activeCitations:
-          msg.citations && msg.citations.length > 0 ? msg.citations : state.activeCitations,
+        ...(msg.role === "user" ? { citationPinnedByClick: false } : {}),
       };
     }),
 
   updateMessage: (conversationId, messageId, updater) =>
     set((state) => {
-      let nextCitations = state.activeCitations;
       const conversations = state.conversations.map((c) => {
         if (c.id !== conversationId) return c;
         return {
           ...c,
           updatedAt: new Date().toISOString(),
-          messages: c.messages.map((m) => {
-            if (m.id !== messageId) return m;
-            const updated = updater(m);
-            if (updated.citations && updated.citations.length > 0) {
-              nextCitations = updated.citations;
-            }
-            return updated;
-          }),
+          messages: c.messages.map((m) => (m.id === messageId ? updater(m) : m)),
         };
       });
-      return { conversations, activeCitations: nextCitations };
+      return { conversations };
+    }),
+
+  focusAnswerCitations: (conversationId, messageId, question, citations) =>
+    set((state) => {
+      if (state.activeConversationId !== conversationId || state.citationPinnedByClick) {
+        return state;
+      }
+      const conv = state.conversations.find((c) => c.id === conversationId);
+      const msg = conv?.messages.find((m) => m.id === messageId);
+      return {
+        activeCitationMessageId: messageId,
+        activeCitationQuestion: question,
+        activeCitations: citations ?? msg?.citations ?? [],
+        selectedCitationId: null,
+      };
     }),
 
   truncateAfterMessage: (conversationId, messageId) =>
@@ -451,11 +541,23 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
       return { conversations };
     }),
 
-  selectCitation: (chunkId, citations) =>
-    set((state) => ({
-      selectedCitationId: chunkId,
-      activeCitations: citations ?? state.activeCitations,
-    })),
+  selectCitation: (chunkId, citations, messageId, question) =>
+    set((state) => {
+      const conv = state.conversations.find((c) => c.id === state.activeConversationId);
+      const latestAssistant = conv
+        ? [...conv.messages].reverse().find((m) => m.role === "assistant" && !m.isError)
+        : undefined;
+      const isOlderOrStreaming =
+        Boolean(messageId) &&
+        (messageId !== latestAssistant?.id || Boolean(latestAssistant?.isStreaming));
+      return {
+        selectedCitationId: chunkId,
+        activeCitations: citations ?? state.activeCitations,
+        activeCitationMessageId: messageId ?? state.activeCitationMessageId,
+        activeCitationQuestion: question ?? state.activeCitationQuestion,
+        citationPinnedByClick: messageId ? isOlderOrStreaming : state.citationPinnedByClick,
+      };
+    }),
 
   resetWorkspace: () =>
     set({
@@ -468,5 +570,8 @@ export const useClinicalStore = create<ClinicalWorkspaceState>((set, get) => ({
       historyNextToken: null,
       selectedCitationId: null,
       activeCitations: [],
+      activeCitationMessageId: null,
+      activeCitationQuestion: null,
+      citationPinnedByClick: false,
     }),
 }));

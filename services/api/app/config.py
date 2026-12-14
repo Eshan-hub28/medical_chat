@@ -80,7 +80,7 @@ class Settings(BaseSettings):
         return diagnosis_cds_enabled(value)
 
     clinical_disclaimer: str = (
-        "Advisory only (SR-6): DocPedia is a clinical decision-support and reference "
+        "Advisory only (SR-6): DocPedia is a clinical reference "
         "tool for verified medical professionals. It does not replace clinical judgment, "
         "and the treating physician remains responsible for all clinical decisions."
     )
