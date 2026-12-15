@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib/core';
 import { Construct } from 'constructs';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import * as rds from 'aws-cdk-lib/aws-rds';
 
 export class DocPediaDataStack extends cdk.Stack {
@@ -33,6 +34,30 @@ export class DocPediaDataStack extends cdk.Stack {
     });
 
     // Zero-network-access security group (no ingress rules, no outbound traffic).
+    const restrictSgProvider = this.node.children.find((child) =>
+      child.node.id.startsWith('Custom::VpcRestrictDefaultSG'),
+    );
+    const restrictSgHandler = restrictSgProvider?.node
+      .findAll()
+      .find(
+        (child): child is cdk.CfnResource =>
+          cdk.CfnResource.isCfnResource(child) &&
+          child.cfnResourceType === 'AWS::Lambda::Function',
+      );
+    if (restrictSgHandler) {
+      const restrictSgLogGroup = new logs.LogGroup(
+        this,
+        'VpcRestrictDefaultSgLogGroup',
+        {
+          retention: logs.RetentionDays.ONE_MONTH,
+          removalPolicy: cdk.RemovalPolicy.DESTROY,
+        },
+      );
+      restrictSgHandler.addPropertyOverride('LoggingConfig', {
+        LogGroup: restrictSgLogGroup.logGroupName,
+      });
+    }
+
     const clusterSecurityGroup = new ec2.SecurityGroup(
       this,
       'DocPediaDataClusterSg',

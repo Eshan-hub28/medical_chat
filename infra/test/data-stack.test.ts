@@ -6,6 +6,7 @@ function synthesizeDataTemplate(): Template {
   const app = new cdk.App({
     context: {
       owner: 'eshan',
+      '@aws-cdk/aws-ec2:restrictDefaultSecurityGroup': true,
     },
   });
 
@@ -171,5 +172,32 @@ describe('DocPediaDataStack (Aurora PostgreSQL Serverless v2 + RDS Data API)', (
         );
       }
     }
+  });
+
+  test('7. sets 30-day retention LogGroup on VpcRestrictDefaultSG provider Lambda without altering cluster 16.13 properties', () => {
+    template.hasResourceProperties('AWS::Logs::LogGroup', {
+      RetentionInDays: 30,
+      LogGroupName: Match.absent(),
+    });
+
+    template.hasResource('AWS::Logs::LogGroup', {
+      DeletionPolicy: 'Delete',
+      UpdateReplacePolicy: 'Delete',
+    });
+
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Description: Match.stringLikeRegexp('VPC default security group'),
+      LoggingConfig: {
+        LogGroup: {
+          Ref: Match.stringLikeRegexp('^VpcRestrictDefaultSgLogGroup'),
+        },
+      },
+    });
+
+    template.hasResourceProperties('AWS::RDS::DBCluster', {
+      DeletionProtection: true,
+      Engine: 'aurora-postgresql',
+      EngineVersion: '16.13',
+    });
   });
 });

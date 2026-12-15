@@ -14,6 +14,9 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 
+const SAM_BUILD_IMAGE =
+  'public.ecr.aws/sam/build-python3.12@sha256:c0f06b647c1945ab5e3709ecc0b503385a0d87155ae6172dc5985e9db9ebbb07';
+
 const S3_WILDCARD_ACTION_EXPANSION: Record<string, string[]> = {
   's3:GetObject*': ['s3:GetObject', 's3:GetObjectVersion', 's3:GetObjectAttributes'],
   's3:GetBucket*': ['s3:GetBucketLocation', 's3:GetBucketVersioning'],
@@ -175,6 +178,59 @@ export class InfraStack extends cdk.Stack {
       ].join('\n')),
     });
 
+    const webDefaultResponseHeadersPolicy = new cloudfront.ResponseHeadersPolicy(
+      this,
+      'WebDefaultResponseHeadersPolicy',
+      {
+        comment: 'Security headers and CSP-Report-Only for DocPedia SPA',
+        securityHeadersBehavior: {
+          strictTransportSecurity: {
+            accessControlMaxAge: cdk.Duration.seconds(63072000),
+            includeSubdomains: true,
+            preload: false,
+            override: true,
+          },
+          contentTypeOptions: { override: true },
+          frameOptions: {
+            frameOption: cloudfront.HeadersFrameOption.DENY,
+            override: true,
+          },
+          referrerPolicy: {
+            referrerPolicy:
+              cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
+            override: true,
+          },
+        },
+        customHeadersBehavior: {
+          customHeaders: [
+            {
+              header: 'Content-Security-Policy-Report-Only',
+              value:
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://*.execute-api.ap-south-1.amazonaws.com https://cognito-idp.ap-south-1.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+              override: true,
+            },
+          ],
+        },
+      },
+    );
+
+    const chatStreamResponseHeadersPolicy = new cloudfront.ResponseHeadersPolicy(
+      this,
+      'ChatStreamResponseHeadersPolicy',
+      {
+        comment: 'HSTS and nosniff headers for /api/chat/* streaming responses',
+        securityHeadersBehavior: {
+          strictTransportSecurity: {
+            accessControlMaxAge: cdk.Duration.seconds(63072000),
+            includeSubdomains: true,
+            preload: false,
+            override: true,
+          },
+          contentTypeOptions: { override: true },
+        },
+      },
+    );
+
     // Note: minimumProtocolVersion (TLSv1.2_2021) is applied once a custom ACM certificate is attached.
     const distribution = new cloudfront.Distribution(this, 'WebDistribution', {
       comment: 'DocPedia chat-dev web workspace (static export)',
@@ -184,6 +240,7 @@ export class InfraStack extends cdk.Stack {
         origin: origins.S3BucketOrigin.withOriginAccessControl(webBucket),
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        responseHeadersPolicy: webDefaultResponseHeadersPolicy,
         functionAssociations: [
           {
             function: spaRewriteFunction,
@@ -252,21 +309,7 @@ export class InfraStack extends cdk.Stack {
         userPassword: true,
         userSrp: true,
       },
-      oAuth: {
-        flows: {
-          authorizationCodeGrant: true,
-        },
-        scopes: [
-          cognito.OAuthScope.OPENID,
-          cognito.OAuthScope.EMAIL,
-          cognito.OAuthScope.PROFILE,
-        ],
-        // CloudFront callback/logout URLs were removed to break a CDK dependency cycle
-        // (decision D-031); hosted-UI login from the CloudFront site is unsupported
-        // until a fixed custom domain exists.
-        callbackUrls: [`${localWebOriginUrl}/auth/callback`],
-        logoutUrls: [localWebOriginUrl],
-      },
+      disableOAuth: true,
       preventUserExistenceErrors: true,
     });
 
@@ -276,7 +319,11 @@ export class InfraStack extends cdk.Stack {
       partitionKey: { name: 'sub', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      deletionProtection: true,
+      pointInTimeRecoverySpecification: {
+        pointInTimeRecoveryEnabled: true,
+      },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
     const authAuditTable = new dynamodb.Table(this, 'AuthAuditTable', {
@@ -285,7 +332,11 @@ export class InfraStack extends cdk.Stack {
       sortKey: { name: 'event_sk', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      deletionProtection: true,
+      pointInTimeRecoverySpecification: {
+        pointInTimeRecoveryEnabled: true,
+      },
+      removalPolicy: cdk.RemovalPolicy.RETAIN,
     });
 
     const chatHistoryTable = new dynamodb.Table(this, 'ChatHistoryTable', {
@@ -303,7 +354,7 @@ export class InfraStack extends cdk.Stack {
 
     // 5. Python 3.12 FastAPI Lambda (Mangum adapter, $0-when-idle)
     const apiLogGroup = new logs.LogGroup(this, 'ApiHandlerLogGroup', {
-      retention: logs.RetentionDays.TWO_WEEKS,
+      retention: logs.RetentionDays.ONE_MONTH,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -339,6 +390,18 @@ export class InfraStack extends cdk.Stack {
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ['dynamodb:PutItem', 'dynamodb:Query', 'dynamodb:DescribeTable'],
+        resources: [authAuditTable.tableArn],
+      }),
+    );
+
+    apiLambdaRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: [
+          'dynamodb:UpdateItem',
+          'dynamodb:DeleteItem',
+          'dynamodb:BatchWriteItem',
+        ],
         resources: [authAuditTable.tableArn],
       }),
     );
@@ -415,15 +478,13 @@ export class InfraStack extends cdk.Stack {
           '**/*.db',
         ],
         bundling: {
-          image: cdk.DockerImage.fromRegistry(
-            'public.ecr.aws/sam/build-python3.12:latest',
-          ),
+          image: cdk.DockerImage.fromRegistry(SAM_BUILD_IMAGE),
           platform: 'linux/amd64',
           command: [
             'bash',
             '-c',
             [
-              'pip install --no-cache-dir -r api/requirements-lambda.txt -t /asset-output',
+              'pip install --no-cache-dir --no-deps --timeout 120 --retries 10 -r api/requirements-lambda.lock.txt -t /asset-output',
               'mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator /asset-output/orchestrator/retrieval',
               'cp api/app/*.py /asset-output/app/',
               'cp tools/*.py /asset-output/tools/',
@@ -483,6 +544,18 @@ export class InfraStack extends cdk.Stack {
       new iam.PolicyStatement({
         effect: iam.Effect.ALLOW,
         actions: ['dynamodb:PutItem'],
+        resources: [authAuditTable.tableArn],
+      }),
+    );
+
+    chatStreamRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.DENY,
+        actions: [
+          'dynamodb:UpdateItem',
+          'dynamodb:DeleteItem',
+          'dynamodb:BatchWriteItem',
+        ],
         resources: [authAuditTable.tableArn],
       }),
     );
@@ -549,15 +622,13 @@ export class InfraStack extends cdk.Stack {
           '**/*.db',
         ],
         bundling: {
-          image: cdk.DockerImage.fromRegistry(
-            'public.ecr.aws/sam/build-python3.12:latest',
-          ),
+          image: cdk.DockerImage.fromRegistry(SAM_BUILD_IMAGE),
           platform: 'linux/amd64',
           command: [
             'bash',
             '-c',
             [
-              'pip install --no-cache-dir -r api/requirements-stream.txt -t /asset-output',
+              'pip install --no-cache-dir --no-deps --timeout 120 --retries 10 -r api/requirements-stream.lock.txt -t /asset-output',
               'mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator /asset-output/orchestrator/retrieval',
               'cp api/app/*.py /asset-output/app/',
               'cp tools/*.py /asset-output/tools/',
@@ -621,7 +692,9 @@ export class InfraStack extends cdk.Stack {
       {
         allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
         cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+        compress: false,
         originRequestPolicy: chatStreamOriginRequestPolicy,
+        responseHeadersPolicy: chatStreamResponseHeadersPolicy,
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
       },
     );
@@ -709,7 +782,7 @@ export class InfraStack extends cdk.Stack {
 
     // 7. Deploy static Next.js export + runtime /config.json to private S3 bucket
     const webDeployLogGroup = new logs.LogGroup(this, 'WebDeployLogGroup', {
-      retention: logs.RetentionDays.ONE_WEEK,
+      retention: logs.RetentionDays.ONE_MONTH,
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 

@@ -1,0 +1,21 @@
+# Locked dependencies for ApiHandlerFunction
+# Base image: public.ecr.aws/sam/build-python3.12@sha256:c0f06b647c1945ab5e3709ecc0b503385a0d87155ae6172dc5985e9db9ebbb07
+# Generated: 2026-12-15 (pip freeze from services/api/requirements-lambda.txt, platform linux/amd64)
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+cffi==2.1.1
+cryptography==51.0.1
+fastapi==0.165.2
+idna==3.22
+mangum==0.22.0
+opentelemetry-api==1.45.3
+pycparser==3.12
+pydantic==2.14.4
+pydantic-settings==2.16.4
+pydantic_core==2.50.5
+PyJWT==2.15.1
+python-dotenv==1.2.4
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0

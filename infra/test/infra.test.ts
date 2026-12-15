@@ -69,6 +69,9 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         CustomErrorResponses: Match.absent(),
         DefaultCacheBehavior: {
           ViewerProtocolPolicy: 'redirect-to-https',
+          ResponseHeadersPolicyId: {
+            Ref: Match.stringLikeRegexp('^WebDefaultResponseHeadersPolicy'),
+          },
           FunctionAssociations: [
             Match.objectLike({
               EventType: 'viewer-request',
@@ -83,6 +86,10 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
             PathPattern: '/api/chat/*',
             AllowedMethods: ['GET', 'HEAD', 'OPTIONS', 'PUT', 'PATCH', 'POST', 'DELETE'],
             CachePolicyId: '4135ea2d-6df8-44a3-9df3-4b5a84be39ad',
+            Compress: false,
+            ResponseHeadersPolicyId: {
+              Ref: Match.stringLikeRegexp('^ChatStreamResponseHeadersPolicy'),
+            },
             ViewerProtocolPolicy: 'redirect-to-https',
             FunctionAssociations: Match.absent(),
           }),
@@ -127,6 +134,60 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         expect(header.toLowerCase().startsWith('x-amz-')).toBe(false);
       }
     }
+
+    const responseHeadersPolicies = template.findResources(
+      'AWS::CloudFront::ResponseHeadersPolicy',
+    );
+    expect(Object.keys(responseHeadersPolicies)).toHaveLength(2);
+
+    template.hasResourceProperties('AWS::CloudFront::ResponseHeadersPolicy', {
+      ResponseHeadersPolicyConfig: {
+        SecurityHeadersConfig: {
+          StrictTransportSecurity: {
+            AccessControlMaxAgeSec: 63072000,
+            IncludeSubdomains: true,
+            Preload: false,
+            Override: true,
+          },
+          ContentTypeOptions: { Override: true },
+          FrameOptions: { FrameOption: 'DENY', Override: true },
+          ReferrerPolicy: {
+            ReferrerPolicy: 'strict-origin-when-cross-origin',
+            Override: true,
+          },
+        },
+        CustomHeadersConfig: {
+          Items: [
+            {
+              Header: 'Content-Security-Policy-Report-Only',
+              Override: true,
+              Value:
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://*.execute-api.ap-south-1.amazonaws.com https://cognito-idp.ap-south-1.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            },
+          ],
+        },
+      },
+    });
+
+    const streamHeaderPolicy = Object.entries(responseHeadersPolicies).find(
+      ([logicalId]) => logicalId.startsWith('ChatStreamResponseHeadersPolicy'),
+    );
+    expect(streamHeaderPolicy).toBeDefined();
+    expect(
+      streamHeaderPolicy![1].Properties?.ResponseHeadersPolicyConfig,
+    ).toEqual({
+      Name: expect.any(String),
+      Comment: expect.any(String),
+      SecurityHeadersConfig: {
+        StrictTransportSecurity: {
+          AccessControlMaxAgeSec: 63072000,
+          IncludeSubdomains: true,
+          Preload: false,
+          Override: true,
+        },
+        ContentTypeOptions: { Override: true },
+      },
+    });
   });
 
   test('configures Cognito User Pool with mandatory TOTP MFA, 15m tokens, and ClinicalReviewer group', () => {
@@ -183,8 +244,10 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
         IdToken: 'minutes',
         RefreshToken: 'minutes',
       },
-      AllowedOAuthFlows: ['code'],
-      AllowedOAuthFlowsUserPoolClient: true,
+      AllowedOAuthFlowsUserPoolClient: false,
+      AllowedOAuthFlows: Match.absent(),
+      CallbackURLs: Match.absent(),
+      LogoutURLs: Match.absent(),
       ExplicitAuthFlows: Match.arrayWith([
         'ALLOW_USER_PASSWORD_AUTH',
         'ALLOW_USER_SRP_AUTH',
@@ -194,34 +257,54 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
   });
 
   test('creates DynamoDB On-Demand tables with PAY_PER_REQUEST billing', () => {
-    template.hasResourceProperties('AWS::DynamoDB::Table', {
-      TableName: 'docpedia-chat-dev-doctor-profiles',
-      BillingMode: 'PAY_PER_REQUEST',
-      KeySchema: [{ AttributeName: 'sub', KeyType: 'HASH' }],
-    });
-
-    template.hasResourceProperties('AWS::DynamoDB::Table', {
-      TableName: 'docpedia-chat-dev-auth-audit',
-      BillingMode: 'PAY_PER_REQUEST',
-      KeySchema: [
-        { AttributeName: 'sub', KeyType: 'HASH' },
-        { AttributeName: 'event_sk', KeyType: 'RANGE' },
-      ],
-    });
-
-    template.hasResourceProperties('AWS::DynamoDB::Table', {
-      TableName: 'docpedia-chat-dev-chat-history',
-      BillingMode: 'PAY_PER_REQUEST',
-      KeySchema: [
-        { AttributeName: 'sub', KeyType: 'HASH' },
-        { AttributeName: 'item_sk', KeyType: 'RANGE' },
-      ],
-      PointInTimeRecoverySpecification: {
-        PointInTimeRecoveryEnabled: true,
+    template.hasResource('AWS::DynamoDB::Table', {
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+      Properties: {
+        TableName: 'docpedia-chat-dev-doctor-profiles',
+        BillingMode: 'PAY_PER_REQUEST',
+        DeletionProtectionEnabled: true,
+        KeySchema: [{ AttributeName: 'sub', KeyType: 'HASH' }],
+        PointInTimeRecoverySpecification: {
+          PointInTimeRecoveryEnabled: true,
+        },
       },
-      TimeToLiveSpecification: {
-        AttributeName: 'expires_at',
-        Enabled: true,
+    });
+
+    template.hasResource('AWS::DynamoDB::Table', {
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+      Properties: {
+        TableName: 'docpedia-chat-dev-auth-audit',
+        BillingMode: 'PAY_PER_REQUEST',
+        DeletionProtectionEnabled: true,
+        KeySchema: [
+          { AttributeName: 'sub', KeyType: 'HASH' },
+          { AttributeName: 'event_sk', KeyType: 'RANGE' },
+        ],
+        PointInTimeRecoverySpecification: {
+          PointInTimeRecoveryEnabled: true,
+        },
+      },
+    });
+
+    template.hasResource('AWS::DynamoDB::Table', {
+      DeletionPolicy: 'Delete',
+      UpdateReplacePolicy: 'Delete',
+      Properties: {
+        TableName: 'docpedia-chat-dev-chat-history',
+        BillingMode: 'PAY_PER_REQUEST',
+        KeySchema: [
+          { AttributeName: 'sub', KeyType: 'HASH' },
+          { AttributeName: 'item_sk', KeyType: 'RANGE' },
+        ],
+        PointInTimeRecoverySpecification: {
+          PointInTimeRecoveryEnabled: true,
+        },
+        TimeToLiveSpecification: {
+          AttributeName: 'expires_at',
+          Enabled: true,
+        },
       },
     });
   });
@@ -593,6 +676,48 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
     template.hasOutput('HttpApiUrl', {});
     template.hasOutput('CognitoUserPoolId', {});
     template.hasOutput('CognitoClientId', {});
+  });
+
+  test('enforces immutable AuthAudit DENY statements on both Lambda roles and 30-day retention on all LogGroups', () => {
+    const logGroups = template.findResources('AWS::Logs::LogGroup');
+    expect(Object.keys(logGroups).length).toBeGreaterThanOrEqual(3);
+    for (const [logicalId, resource] of Object.entries(logGroups)) {
+      expect({
+        logicalId,
+        retention: resource.Properties?.RetentionInDays,
+      }).toEqual({
+        logicalId,
+        retention: 30,
+      });
+    }
+
+    const policies = template.findResources('AWS::IAM::Policy');
+    for (const rolePrefix of ['ApiHandlerRole', 'ChatStreamRole']) {
+      const policyEntry = Object.entries(policies).find(([, res]) => {
+        const roles = res.Properties?.Roles ?? [];
+        return roles.some(
+          (r: { Ref?: string }) =>
+            typeof r?.Ref === 'string' && r.Ref.startsWith(rolePrefix),
+        );
+      });
+      expect(policyEntry).toBeDefined();
+      const statements = policyEntry![1].Properties.PolicyDocument.Statement;
+      expect(statements).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            Effect: 'Deny',
+            Action: [
+              'dynamodb:UpdateItem',
+              'dynamodb:DeleteItem',
+              'dynamodb:BatchWriteItem',
+            ],
+            Resource: {
+              'Fn::GetAtt': [expect.stringMatching(/^AuthAuditTable/), 'Arn'],
+            },
+          }),
+        ]),
+      );
+    }
   });
 
   test('writes patientContextEnabled: false into runtime config.json in DeployWebAssets', () => {
