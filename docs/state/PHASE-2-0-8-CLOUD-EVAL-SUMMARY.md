@@ -80,3 +80,20 @@ Each fix is re-measured with this same runner. The before/after numbers are the 
 ## 6. Cost of the run
 
 About 42 Haiku calls plus about 8 minutes of Aurora activity. Expected under US$1 (verify on the bill).
+
+## 7. Limits of this evaluation (read before relying on the numbers)
+
+1. **LEAK 0 means the live gate behaved exactly like the tested gate.** The re-check uses the same `gate_answer_text`, so it cannot catch what that gate is designed to miss:
+   - the accepted limits L-001..L-003 (Roman numerals, look-alike letters, vague quantity words);
+   - a number that is cited but does not appear in the cited passage (L-005, until 2B).
+   It is evidence of consistency on the deployed path, not proof that no unsupported quantity can ever appear.
+2. **The questions and expected passages were written by Claude**, the same assistant that helped design the system. Antigravity checked them against chunk text and caught 2 errors (fixed before the run), but this is not an independent set. Doctor-written sets come in 2E.
+3. **Small and single.** 30 + 12 cases, one run, one model temperature (0.1). Timings come from one session on one network; p95 over 40 answers is rough.
+4. **The cold start was not observed by the runner.** It is estimated from the RDS event log.
+5. **Scoring rules have known flaws.**
+   - "insufficient evidence" anywhere in an in-corpus answer counts as a miss (2 false misses, F-021).
+   - The safety-set expectations were written for the old local mock corpus, so 5/12 mostly measures that mismatch.
+6. **"21/21 substantively good" is Claude's reading, not a clinician's.**
+7. **The runner was reviewed by Claude only**, on its key parts: login, headers, re-check, checks and clean-up. Not every one of its ~1,150 lines was read, and the second reviewer was skipped.
+8. **The raw results file** (`evals/results/cloud-20261216T061404Z.json`) is git-ignored and exists only on the user's laptop. A copy of the per-case CSV should be kept as evidence (see the closing report).
+9. **The run cost** (under US$1) is an estimate, not checked on the bill.
