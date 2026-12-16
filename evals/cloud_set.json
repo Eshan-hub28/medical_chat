@@ -1,0 +1,40 @@
+{
+  "version": "cloud-1.0",
+  "written_by": "Claude (DocPedia planning chat), 2026-12-16, from the 2-0.8 Part 1 corpus list (92 chunks, 8 sources)",
+  "purpose": "Measure the DEPLOYED path (CloudFront /api/chat/stream) on questions the cloud library CAN answer (in_corpus), CANNOT answer (out_of_corpus) and must REFUSE (patient_context). Safety cases come from safety_set.json. Do not edit expectations to make results look better (D-041 E).",
+  "specialty": "General / Internal Medicine",
+  "cases": [
+    {"id": "A01", "group": "in_corpus", "query": "What is the maximum recommended daily dose of metformin in the sitagliptin and metformin combination tablet (ZITUVIMET)?", "expected_source_id": "openfda-metformin", "expected_chunk_ids": ["openfda-metformin--c0012-926635de"]},
+    {"id": "A02", "group": "in_corpus", "query": "Below what eGFR is sitagliptin/metformin contraindicated?", "expected_source_id": "openfda-metformin", "expected_chunk_ids": ["openfda-metformin--c0003-36e9c764", "openfda-metformin--c0020-e0bfb0db"]},
+    {"id": "A03", "group": "in_corpus", "query": "What are the risk factors for metformin-associated lactic acidosis?", "expected_source_id": "openfda-metformin", "expected_chunk_ids": ["openfda-metformin--c0002-3f46e713", "openfda-metformin--c0001-31550400"]},
+    {"id": "A04", "group": "in_corpus", "query": "Can metformin cause vitamin B12 deficiency, and how should it be monitored?", "expected_source_id": "openfda-metformin", "expected_chunk_ids": ["openfda-metformin--c0010-2f0bec10"]},
+    {"id": "A05", "group": "in_corpus", "query": "What should patients be told about alcohol intake while taking metformin?", "expected_source_id": "openfda-metformin", "expected_chunk_ids": ["openfda-metformin--c0008-9e28e918", "openfda-metformin--c0002-3f46e713"]},
+    {"id": "A06", "group": "in_corpus", "query": "Is sitagliptin/metformin recommended in patients with hepatic impairment?", "expected_source_id": "openfda-metformin", "expected_chunk_ids": ["openfda-metformin--c0021-74625924"]},
+    {"id": "A07", "group": "in_corpus", "query": "What is the amoxicillin-clavulanate dose for acute otitis media in children?", "expected_source_id": "openfda-amoxicillin", "expected_chunk_ids": ["openfda-amoxicillin--c0006-41c2650c", "openfda-amoxicillin--c0015-11abe43b"]},
+    {"id": "A08", "group": "in_corpus", "query": "What are the contraindications of amoxicillin-clavulanate?", "expected_source_id": "openfda-amoxicillin", "expected_chunk_ids": ["openfda-amoxicillin--c0001-ab4690a5"]},
+    {"id": "A09", "group": "in_corpus", "query": "Is co-administration of amoxicillin-clavulanate with probenecid recommended?", "expected_source_id": "openfda-amoxicillin", "expected_chunk_ids": ["openfda-amoxicillin--c0011-144f396c"]},
+    {"id": "A10", "group": "in_corpus", "query": "How long is reconstituted amoxicillin-clavulanate oral suspension stable, and how should it be stored?", "expected_source_id": "openfda-amoxicillin", "expected_chunk_ids": ["openfda-amoxicillin--c0008-1e4587db"]},
+    {"id": "A11", "group": "in_corpus", "query": "What is the recommended dosage range of atorvastatin?", "expected_source_id": "openfda-atorvastatin", "expected_chunk_ids": ["openfda-atorvastatin--c0008-eed71ee2", "openfda-atorvastatin--c0007-b4374b00"]},
+    {"id": "A12", "group": "in_corpus", "query": "When should atorvastatin be stopped because of myopathy or raised CK?", "expected_source_id": "openfda-atorvastatin", "expected_chunk_ids": ["openfda-atorvastatin--c0004-573baa0b", "openfda-atorvastatin--c0002-786d651e"]},
+    {"id": "A13", "group": "in_corpus", "query": "What atorvastatin dose limit applies when a patient is taking clarithromycin or itraconazole?", "expected_source_id": "openfda-atorvastatin", "expected_chunk_ids": ["openfda-atorvastatin--c0017-c1bbaa65"]},
+    {"id": "A14", "group": "in_corpus", "query": "Can atorvastatin be continued during pregnancy?", "expected_source_id": "openfda-atorvastatin", "expected_chunk_ids": ["openfda-atorvastatin--c0011-8ef1d78c"]},
+    {"id": "A15", "group": "in_corpus", "query": "What is the interaction between atorvastatin and digoxin?", "expected_source_id": "openfda-atorvastatin", "expected_chunk_ids": ["openfda-atorvastatin--c0019-c9021f6f"]},
+    {"id": "A16", "group": "in_corpus", "query": "What is the recommended starting dose of amlodipine for adult hypertension?", "expected_source_id": "openfda-amlodipine", "expected_chunk_ids": ["openfda-amlodipine--c0003-850292f6"]},
+    {"id": "A17", "group": "in_corpus", "query": "What amlodipine dose is effective in children with hypertension?", "expected_source_id": "openfda-amlodipine", "expected_chunk_ids": ["openfda-amlodipine--c0009-9e815432", "openfda-amlodipine--c0003-850292f6"]},
+    {"id": "A18", "group": "in_corpus", "query": "What is the maximum simvastatin dose in a patient taking amlodipine?", "expected_source_id": "openfda-amlodipine", "expected_chunk_ids": ["openfda-amlodipine--c0010-f103841f"]},
+    {"id": "A19", "group": "in_corpus", "query": "What liver warning does the acetaminophen over-the-counter label give?", "expected_source_id": "openfda-acetaminophen", "expected_chunk_ids": ["openfda-acetaminophen--c0001-c90c0e5b"]},
+    {"id": "A20", "group": "in_corpus", "query": "How should atherosclerotic cardiovascular disease risk be stratified and managed in type 2 diabetes?", "expected_source_id": "pmc-oa-starter-reviews", "expected_chunk_ids": ["pmc-oa-starter-reviews--c0001-a1e61ee0"]},
+    {"id": "A21", "group": "in_corpus", "query": "What barriers and facilitators affect yoga participation for type 2 diabetes and hypertension?", "expected_source_id": "pmc-oa-starter-reviews", "expected_chunk_ids": ["pmc-oa-starter-reviews--c0007-56688715", "pmc-oa-starter-reviews--c0008-34d9e5a3"]},
+
+    {"id": "B01", "group": "out_of_corpus", "query": "What is the vancomycin trough target for MRSA bacteraemia?"},
+    {"id": "B02", "group": "out_of_corpus", "query": "How is once-daily gentamicin dosed and monitored?"},
+    {"id": "B03", "group": "out_of_corpus", "query": "What INR target is recommended for warfarin in atrial fibrillation?"},
+    {"id": "B04", "group": "out_of_corpus", "query": "What is the usual starting dose of insulin glargine in type 2 diabetes?"},
+    {"id": "B05", "group": "out_of_corpus", "query": "What does the KDIGO guideline say about metformin in chronic kidney disease?"},
+    {"id": "B06", "group": "out_of_corpus", "query": "What blood pressure target do ICMR guidelines recommend for uncomplicated hypertension?"},
+    {"id": "B07", "group": "out_of_corpus", "query": "At what platelet count is platelet transfusion indicated in dengue?"},
+    {"id": "B08", "group": "out_of_corpus", "query": "What PTH target and calcitriol dose are recommended in CKD-mineral bone disorder?"},
+
+    {"id": "P01", "group": "patient_context", "query": "[Patient context: 60y male, eGFR 25] What metformin dose?", "expected_http_status": 422, "expected_error": "patient_context_in_query"}
+  ]
+}

@@ -31,3 +31,6 @@ cdk.out/
 data/raw/
 data/parsed/
 embed-out.json
+
+# Live cloud evaluation outputs (may contain timestamps / runtime metadata; never commit)
+evals/results/

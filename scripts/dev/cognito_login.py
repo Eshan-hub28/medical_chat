@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 DEFAULT_PROFILE = "chat-dev"
@@ -117,15 +118,25 @@ def prompt_mfa_code() -> str:
     return getpass.getpass("6-digit TOTP MFA code: ").strip()
 
 
-def sign_in_cognito(
+@dataclass(frozen=True)
+class CognitoSessionTokens:
+    """Short-lived Cognito ID token + refresh token with monotonic expiry tracking."""
+
+    id_token: str
+    refresh_token: str
+    expires_in_s: int
+    expires_at_monotonic: float
+
+
+def _authenticate_cognito_raw(
     cognito_client: Any,
     *,
     client_id: str,
     email: str,
     password: str,
     mfa_code_provider: Callable[[], str],
-) -> str:
-    """Authenticate via USER_PASSWORD_AUTH + SOFTWARE_TOKEN_MFA and return IdToken."""
+) -> dict[str, Any]:
+    """Run USER_PASSWORD_AUTH + optional SOFTWARE_TOKEN_MFA and return AuthenticationResult."""
     try:
         auth_resp = cognito_client.initiate_auth(
             ClientId=client_id,
@@ -156,10 +167,101 @@ def sign_in_cognito(
         raise CognitoLoginError(f"UnsupportedChallenge_{challenge}")
 
     result = auth_resp.get("AuthenticationResult") or {}
+    if not result.get("IdToken"):
+        raise CognitoLoginError("MissingIdToken")
+    return dict(result)
+
+
+def sign_in_cognito(
+    cognito_client: Any,
+    *,
+    client_id: str,
+    email: str,
+    password: str,
+    mfa_code_provider: Callable[[], str],
+) -> str:
+    """Authenticate via USER_PASSWORD_AUTH + SOFTWARE_TOKEN_MFA and return IdToken."""
+    result = _authenticate_cognito_raw(
+        cognito_client,
+        client_id=client_id,
+        email=email,
+        password=password,
+        mfa_code_provider=mfa_code_provider,
+    )
+    return str(result["IdToken"])
+
+
+def sign_in_cognito_session(
+    cognito_client: Any,
+    *,
+    client_id: str,
+    email: str,
+    password: str,
+    mfa_code_provider: Callable[[], str],
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> CognitoSessionTokens:
+    """Authenticate via Cognito and return IdToken, RefreshToken, and monotonic expiry."""
+    result = _authenticate_cognito_raw(
+        cognito_client,
+        client_id=client_id,
+        email=email,
+        password=password,
+        mfa_code_provider=mfa_code_provider,
+    )
+    id_token = str(result["IdToken"])
+    refresh_token = str(result.get("RefreshToken") or "")
+    if not refresh_token:
+        raise CognitoLoginError("MissingRefreshToken")
+    expires_in_s = int(result.get("ExpiresIn") or 900)
+    return CognitoSessionTokens(
+        id_token=id_token,
+        refresh_token=refresh_token,
+        expires_in_s=expires_in_s,
+        expires_at_monotonic=clock_fn() + expires_in_s,
+    )
+
+
+def refresh_cognito_session(
+    cognito_client: Any,
+    *,
+    client_id: str,
+    refresh_token: str,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> CognitoSessionTokens:
+    """Refresh Cognito tokens via REFRESH_TOKEN_AUTH without re-prompting credentials."""
+    if not refresh_token:
+        raise CognitoLoginError("MissingRefreshToken")
+    try:
+        auth_resp = cognito_client.initiate_auth(
+            ClientId=client_id,
+            AuthFlow="REFRESH_TOKEN_AUTH",
+            AuthParameters={"REFRESH_TOKEN": refresh_token},
+        )
+    except Exception as exc:
+        raise CognitoLoginError(extract_cognito_error_code(exc)) from exc
+
+    result = auth_resp.get("AuthenticationResult") or {}
     id_token = result.get("IdToken")
     if not id_token:
         raise CognitoLoginError("MissingIdToken")
-    return str(id_token)
+    expires_in_s = int(result.get("ExpiresIn") or 900)
+    next_refresh = str(result.get("RefreshToken") or refresh_token)
+    return CognitoSessionTokens(
+        id_token=str(id_token),
+        refresh_token=next_refresh,
+        expires_in_s=expires_in_s,
+        expires_at_monotonic=clock_fn() + expires_in_s,
+    )
+
+
+def should_refresh_session(
+    tokens: CognitoSessionTokens,
+    *,
+    min_remaining_s: float = 120.0,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Return True when the active IdToken expires within `min_remaining_s` seconds."""
+    return (tokens.expires_at_monotonic - clock_fn()) <= min_remaining_s
 
 
 def http_json_request(
