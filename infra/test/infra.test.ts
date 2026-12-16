@@ -140,6 +140,9 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
     );
     expect(Object.keys(responseHeadersPolicies)).toHaveLength(2);
 
+    const expectedCsp =
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://*.execute-api.ap-south-1.amazonaws.com https://cognito-idp.ap-south-1.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
     template.hasResourceProperties('AWS::CloudFront::ResponseHeadersPolicy', {
       ResponseHeadersPolicyConfig: {
         SecurityHeadersConfig: {
@@ -155,19 +158,25 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
             ReferrerPolicy: 'strict-origin-when-cross-origin',
             Override: true,
           },
+          ContentSecurityPolicy: {
+            ContentSecurityPolicy: expectedCsp,
+            Override: true,
+          },
         },
-        CustomHeadersConfig: {
-          Items: [
-            {
-              Header: 'Content-Security-Policy-Report-Only',
-              Override: true,
-              Value:
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://*.execute-api.ap-south-1.amazonaws.com https://cognito-idp.ap-south-1.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
-            },
-          ],
-        },
+        CustomHeadersConfig: Match.absent(),
       },
     });
+
+    const webHeaderPolicy = Object.entries(responseHeadersPolicies).find(
+      ([logicalId]) => logicalId.startsWith('WebDefaultResponseHeadersPolicy'),
+    );
+    expect(webHeaderPolicy).toBeDefined();
+    expect(
+      webHeaderPolicy![1].Properties?.ResponseHeadersPolicyConfig?.CustomHeadersConfig,
+    ).toBeUndefined();
+    expect(JSON.stringify(template.toJSON())).not.toContain(
+      'Content-Security-Policy-Report-Only',
+    );
 
     const streamHeaderPolicy = Object.entries(responseHeadersPolicies).find(
       ([logicalId]) => logicalId.startsWith('ChatStreamResponseHeadersPolicy'),

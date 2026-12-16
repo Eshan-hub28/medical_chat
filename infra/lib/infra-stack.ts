@@ -17,6 +17,9 @@ import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 const SAM_BUILD_IMAGE =
   'public.ecr.aws/sam/build-python3.12@sha256:c0f06b647c1945ab5e3709ecc0b503385a0d87155ae6172dc5985e9db9ebbb07';
 
+const WEB_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://*.execute-api.ap-south-1.amazonaws.com https://cognito-idp.ap-south-1.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
 const S3_WILDCARD_ACTION_EXPANSION: Record<string, string[]> = {
   's3:GetObject*': ['s3:GetObject', 's3:GetObjectVersion', 's3:GetObjectAttributes'],
   's3:GetBucket*': ['s3:GetBucketLocation', 's3:GetBucketVersioning'],
@@ -182,7 +185,7 @@ export class InfraStack extends cdk.Stack {
       this,
       'WebDefaultResponseHeadersPolicy',
       {
-        comment: 'Security headers and CSP-Report-Only for DocPedia SPA',
+        comment: 'Security headers and enforcing CSP for DocPedia SPA',
         securityHeadersBehavior: {
           strictTransportSecurity: {
             accessControlMaxAge: cdk.Duration.seconds(63072000),
@@ -200,16 +203,10 @@ export class InfraStack extends cdk.Stack {
               cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN,
             override: true,
           },
-        },
-        customHeadersBehavior: {
-          customHeaders: [
-            {
-              header: 'Content-Security-Policy-Report-Only',
-              value:
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://*.execute-api.ap-south-1.amazonaws.com https://cognito-idp.ap-south-1.amazonaws.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
-              override: true,
-            },
-          ],
+          contentSecurityPolicy: {
+            contentSecurityPolicy: WEB_CSP,
+            override: true,
+          },
         },
       },
     );
