@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,7 +18,7 @@ from fastapi.testclient import TestClient
 from app.auth import require_verified_doctor
 from app.config import Settings
 from app.repository import SqliteDoctorAuthRepository
-from app.stream_main import create_stream_app
+from app.stream_main import _configure_root_warning_logging, create_stream_app
 
 _SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(_SERVICES_ROOT) not in sys.path:
@@ -355,3 +357,36 @@ def test_stream_app_passes_through_degraded_reason_on_done(tmp_path: Path) -> No
     assert tokens == [RETRIEVAL_UNAVAILABLE_TEXT]
     assert done["fallback_used"] is True
     assert done["degraded_reason"] == "retrieval_unavailable"
+
+
+def test_stream_app_configures_root_stderr_warning_handler_for_orchestrator(
+    monkeypatch: Any,
+) -> None:
+    root_logger = logging.getLogger()
+    orig_handlers = list(root_logger.handlers)
+    orig_level = root_logger.level
+    buf = io.StringIO()
+    try:
+        root_logger.handlers.clear()
+        root_logger.setLevel(logging.WARNING)
+        monkeypatch.setattr(sys, "stderr", buf)
+
+        _configure_root_warning_logging()
+        assert len(root_logger.handlers) == 1
+
+        orch_logger = logging.getLogger("orchestrator.pipeline")
+        orch_logger.warning("pipeline_degraded stage=answer error_class=RuntimeError")
+        orch_logger.info("info_message_should_not_emit")
+    finally:
+        for h in list(root_logger.handlers):
+            root_logger.removeHandler(h)
+        for h in orig_handlers:
+            root_logger.addHandler(h)
+        root_logger.setLevel(orig_level)
+
+    stderr_out = buf.getvalue()
+    assert (
+        "WARNING orchestrator.pipeline pipeline_degraded stage=answer error_class=RuntimeError"
+        in stderr_out
+    )
+    assert "info_message_should_not_emit" not in stderr_out

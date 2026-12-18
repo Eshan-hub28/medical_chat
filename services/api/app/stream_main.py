@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import time
 from collections.abc import Iterator
@@ -41,6 +42,21 @@ if str(_SERVICES_ROOT) not in sys.path:
 
 from orchestrator.models import OrchestratorRequest  # noqa: E402
 from orchestrator.pipeline import ClinicalOrchestrator  # noqa: E402
+
+
+def _configure_root_warning_logging() -> None:
+    """Attach a stderr WARNING handler when Lambda Web Adapter / uvicorn leaves root empty."""
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setLevel(logging.WARNING)
+        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s %(message)s"))
+        root_logger.addHandler(handler)
+        if root_logger.level == logging.NOTSET or root_logger.level > logging.WARNING:
+            root_logger.setLevel(logging.WARNING)
+
+
+_configure_root_warning_logging()
 
 
 def _get_orchestrator(request: Request) -> ClinicalOrchestrator:

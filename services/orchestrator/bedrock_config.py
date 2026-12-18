@@ -3,14 +3,31 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from botocore.config import Config
 
-ANSWER_BEDROCK_CONFIG = Config(
-    retries={"mode": "standard", "max_attempts": 3},
+# Timeout budgets vs AWS limits:
+# - Stream path (CloudFront OriginReadTimeout = 60 s, ChatStreamFunction timeout = 120 s):
+#   classifier/embedding use FAST (connect 5 s + read 10 s, up to 2 attempts; ~25-30 s worst
+#   case before Aurora wake status heartbeats begin), and converse_stream uses STREAM_ANSWER
+#   (connect 5 s + read 20 s, up to 2 attempts; ~45 s worst-case recovery gap < 60 s idle limit).
+# - JSON path (ApiHandlerFunction + HTTP API timeout = 30 s):
+#   JSON_ANSWER uses max_attempts=1 + connect 5 s + read 25 s (~25-30 s single attempt) so slow
+#   Bedrock generation fails inside the handler rather than exhausting the 30 s Lambda budget
+#   with silent retries (warm classifier + embedding + retrieval are <3 s; full worst-case sum
+#   with fast retries exceeds 30 s, so interactive callers use CloudFront /api/chat/stream).
+STREAM_ANSWER_BEDROCK_CONFIG = Config(
+    retries={"mode": "standard", "max_attempts": 2},
     connect_timeout=5,
-    read_timeout=30,
+    read_timeout=20,
+)
+
+JSON_ANSWER_BEDROCK_CONFIG = Config(
+    retries={"mode": "standard", "max_attempts": 1},
+    connect_timeout=5,
+    read_timeout=25,
 )
 
 FAST_BEDROCK_CONFIG = Config(
@@ -19,12 +36,25 @@ FAST_BEDROCK_CONFIG = Config(
     read_timeout=10,
 )
 
+_SAFE_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
-def build_answer_bedrock_client(region_name: str) -> Any:
-    """Create a bedrock-runtime client for clinical answer generation (30s read, 3 attempts)."""
+
+def build_stream_answer_bedrock_client(region_name: str) -> Any:
+    """Create a bedrock-runtime client for streaming answers (20s read, 2 attempts)."""
     import boto3  # type: ignore[import-not-found, import-untyped]
 
-    return boto3.client("bedrock-runtime", region_name=region_name, config=ANSWER_BEDROCK_CONFIG)
+    return boto3.client(
+        "bedrock-runtime", region_name=region_name, config=STREAM_ANSWER_BEDROCK_CONFIG
+    )
+
+
+def build_json_answer_bedrock_client(region_name: str) -> Any:
+    """Create a bedrock-runtime client for JSON /clinical/chat answers (25s read, 1 attempt)."""
+    import boto3  # type: ignore[import-not-found, import-untyped]
+
+    return boto3.client(
+        "bedrock-runtime", region_name=region_name, config=JSON_ANSWER_BEDROCK_CONFIG
+    )
 
 
 def build_fast_bedrock_client(region_name: str) -> Any:
@@ -35,14 +65,19 @@ def build_fast_bedrock_client(region_name: str) -> Any:
 
 
 def extract_bedrock_error_metadata(exc: BaseException | None) -> tuple[str, str]:
-    """Extract `(error_code, retry_attempts)` from botocore exceptions without exception text."""
+    """Extract safe `(error_code, retry_attempts)` from botocore exceptions without text."""
     if exc is None:
         return "none", "none"
     resp = getattr(exc, "response", None)
     if not isinstance(resp, dict):
         return "none", "none"
     err = resp.get("Error")
-    error_code = str(err.get("Code")) if isinstance(err, dict) and err.get("Code") else "none"
+    raw_code = err.get("Code") if isinstance(err, dict) else None
+    if raw_code is None or str(raw_code) == "":
+        error_code = "none"
+    else:
+        code_str = str(raw_code)
+        error_code = code_str if _SAFE_ERROR_CODE_RE.match(code_str) else "other"
     meta = resp.get("ResponseMetadata")
     retries = meta.get("RetryAttempts") if isinstance(meta, dict) else None
     retry_attempts = str(retries) if retries else "none"

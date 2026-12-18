@@ -176,11 +176,6 @@ _FIXED_SYSTEM_EXEMPT_SOURCES: tuple[str, ...] = (
         "Insufficient evidence in retrieved sources to answer this clinical query. "
         "Verify clinically against primary guidelines."
     ),
-    (
-        "Insufficient evidence in retrieved sources to answer this clinical query. "
-        "Verify clinically against primary guidelines or ensure the corpus database "
-        "is populated."
-    ),
     *FIXED_RED_FLAG_BANNERS,
     *FIXED_REFUSAL_MESSAGES,
 )

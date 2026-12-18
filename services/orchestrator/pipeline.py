@@ -11,8 +11,9 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from .bedrock_config import (
-    build_answer_bedrock_client,
     build_fast_bedrock_client,
+    build_json_answer_bedrock_client,
+    build_stream_answer_bedrock_client,
     log_bedrock_retried_if_any,
     log_pipeline_degraded,
 )
@@ -198,14 +199,19 @@ class ClinicalOrchestrator:
             else _truthy_env("ENABLE_DIAGNOSIS_CDS", default=False)
         )
         self.retriever = retriever or HybridRetriever(aws_region=self.aws_region)
-        self._bedrock_client = bedrock_client
-        self._answer_bedrock_client = bedrock_client
+        self._stream_answer_bedrock_client = bedrock_client
+        self._json_answer_bedrock_client = bedrock_client
         self._classifier_bedrock_client = bedrock_client
 
-    def _get_answer_bedrock_client(self) -> Any:
-        if self._answer_bedrock_client is None:
-            self._answer_bedrock_client = build_answer_bedrock_client(self.aws_region)
-        return self._answer_bedrock_client
+    def _get_stream_answer_bedrock_client(self) -> Any:
+        if self._stream_answer_bedrock_client is None:
+            self._stream_answer_bedrock_client = build_stream_answer_bedrock_client(self.aws_region)
+        return self._stream_answer_bedrock_client
+
+    def _get_json_answer_bedrock_client(self) -> Any:
+        if self._json_answer_bedrock_client is None:
+            self._json_answer_bedrock_client = build_json_answer_bedrock_client(self.aws_region)
+        return self._json_answer_bedrock_client
 
     def _get_classifier_bedrock_client(self) -> Any:
         if self._classifier_bedrock_client is None:
@@ -306,7 +312,7 @@ class ClinicalOrchestrator:
             include_patient_context=self.enable_diagnosis_cds,
         )
         try:
-            client = self._get_answer_bedrock_client()
+            client = self._get_json_answer_bedrock_client()
             resp = client.converse(
                 modelId=self.answer_model_id,
                 system=[{"text": _GROUNDED_SYSTEM_PROMPT}],
@@ -557,7 +563,7 @@ class ClinicalOrchestrator:
             stream_failed = False
             stream_retry_attempts = "none"
             try:
-                client = self._get_answer_bedrock_client()
+                client = self._get_stream_answer_bedrock_client()
                 response = client.converse_stream(
                     modelId=self.answer_model_id,
                     system=[{"text": _GROUNDED_SYSTEM_PROMPT}],

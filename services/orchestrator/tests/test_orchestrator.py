@@ -8,7 +8,11 @@ from typing import Any
 
 import pytest
 from botocore.exceptions import ClientError
-from orchestrator.bedrock_config import ANSWER_BEDROCK_CONFIG, FAST_BEDROCK_CONFIG
+from orchestrator.bedrock_config import (
+    FAST_BEDROCK_CONFIG,
+    JSON_ANSWER_BEDROCK_CONFIG,
+    STREAM_ANSWER_BEDROCK_CONFIG,
+)
 from orchestrator.guardrails import (
     FIXED_RED_FLAG_BANNERS,
     FIXED_REFUSAL_MESSAGES,
@@ -1688,20 +1692,104 @@ def test_d059_bedrock_config_applied_to_answer_classifier_and_embedding_clients(
     monkeypatch.setattr("boto3.client", _fake_boto_client)
 
     orch = ClinicalOrchestrator(aws_region="ap-south-1")
-    ans_client = orch._get_answer_bedrock_client()
+    stream_client = orch._get_stream_answer_bedrock_client()
+    json_client = orch._get_json_answer_bedrock_client()
     clf_client = orch._get_classifier_bedrock_client()
-    assert ans_client is not clf_client
+    assert stream_client is not json_client
+    assert stream_client is not clf_client
+    assert json_client is not clf_client
     embed_query_titan("metformin dose", region_name="ap-south-1", raise_on_error=False)
-    assert len(created) == 3
-    assert created[0]["config"] is ANSWER_BEDROCK_CONFIG
-    assert created[1]["config"] is FAST_BEDROCK_CONFIG
+    assert len(created) == 4
+    assert created[0]["config"] is STREAM_ANSWER_BEDROCK_CONFIG
+    assert created[1]["config"] is JSON_ANSWER_BEDROCK_CONFIG
     assert created[2]["config"] is FAST_BEDROCK_CONFIG
-    assert ANSWER_BEDROCK_CONFIG.retries == {"mode": "standard", "max_attempts": 3}
-    assert ANSWER_BEDROCK_CONFIG.connect_timeout == 5
-    assert ANSWER_BEDROCK_CONFIG.read_timeout == 30
+    assert created[3]["config"] is FAST_BEDROCK_CONFIG
+    assert STREAM_ANSWER_BEDROCK_CONFIG.retries == {"mode": "standard", "max_attempts": 2}
+    assert STREAM_ANSWER_BEDROCK_CONFIG.connect_timeout == 5
+    assert STREAM_ANSWER_BEDROCK_CONFIG.read_timeout == 20
+    assert JSON_ANSWER_BEDROCK_CONFIG.retries == {"mode": "standard", "max_attempts": 1}
+    assert JSON_ANSWER_BEDROCK_CONFIG.connect_timeout == 5
+    assert JSON_ANSWER_BEDROCK_CONFIG.read_timeout == 25
     assert FAST_BEDROCK_CONFIG.retries == {"mode": "standard", "max_attempts": 2}
     assert FAST_BEDROCK_CONFIG.connect_timeout == 5
     assert FAST_BEDROCK_CONFIG.read_timeout == 10
+
+    injected = object()
+    orch_injected = ClinicalOrchestrator(bedrock_client=injected)
+    assert orch_injected._get_stream_answer_bedrock_client() is injected
+    assert orch_injected._get_json_answer_bedrock_client() is injected
+    assert orch_injected._get_classifier_bedrock_client() is injected
+    assert not hasattr(orch_injected, "_bedrock_client")
+
+
+def test_d059_stream_leading_whitespace_deltas_then_sentence_streams_cleanly() -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    sentence = "Metformin maximum daily dose is 2,000 mg [c1]."
+
+    class _LeadingWhitespaceStreamBedrock:
+        def converse(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}}
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "stream": [
+                    {"contentBlockDelta": {"delta": {"text": "\n"}}},
+                    {"contentBlockDelta": {"delta": {"text": "\n\n"}}},
+                    {"contentBlockDelta": {"delta": {"text": sentence}}},
+                ]
+            }
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_LeadingWhitespaceStreamBedrock(),
+    )
+    events = list(orch.stream_chat(OrchestratorRequest(query="Metformin max dose")))
+    emitted = "".join(e["data"]["text"] for e in events if e["event"] == "token")
+    done = [e["data"] for e in events if e["event"] == "done"][0]
+    raw = f"\n\n\n{sentence}"
+    expected_gated, _ = gate_answer_text(raw, chunks)
+    assert emitted == expected_gated.strip()
+    assert emitted == sentence
+    assert done["fallback_used"] is False
+    assert done["degraded_reason"] is None
+    assert done["cited_chunk_ids"] == ["c1"]
+
+
+def test_d059_unsafe_error_code_with_spaces_or_query_text_maps_to_other(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+
+    class _UnsafeErrorCodeBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}}
+            raise ClientError(
+                {
+                    "Error": {
+                        "Code": f"Bad Error Code {_SENTINEL_QUERY}",
+                        "Message": _SENTINEL_QUERY,
+                    },
+                    "ResponseMetadata": {"RetryAttempts": 1},
+                },
+                "Converse",
+            )
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_UnsafeErrorCodeBedrock(),
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        res = orch.run(OrchestratorRequest(query=_SENTINEL_QUERY, stream=False))
+
+    assert res.answer == MODEL_UNAVAILABLE_TEXT
+    assert res.degraded_reason == "model_unavailable"
+    assert _SENTINEL_QUERY not in caplog.text
+    assert any(
+        "pipeline_degraded stage=answer error_class=ClientError "
+        "error_code=other retry_attempts=1" in m
+        for m in _warning_messages(caplog)
+    )
 
 
 def test_d059_bottom_line_unreachable_from_fallback_paths() -> None:
