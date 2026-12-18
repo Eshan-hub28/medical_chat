@@ -50,6 +50,7 @@ from orchestrator.models import (  # noqa: E402
     ADVISORY_DISCLAIMER,
     ChatTurn,
     CitationMetadata,
+    DegradedReason,
     HonestyFlag,
     OrchestratorRequest,
     RedFlagAlert,
@@ -111,6 +112,7 @@ class ClinicalChatResponse(BaseModel):
     index_version: str = "pgvector-v1"
     latency_ms: int = 0
     fallback_used: bool = False
+    degraded_reason: DegradedReason | None = None
     conv_id: str | None = None
     history_saved: bool = False
     disclaimer: str = ADVISORY_DISCLAIMER
@@ -343,6 +345,7 @@ def create_clinical_router() -> APIRouter:
                 index_version=response.index_version,
                 latency_ms=response.latency_ms,
                 fallback_used=response.fallback_used,
+                degraded_reason=response.degraded_reason,
                 conv_id=conv_id,
                 history_saved=history_saved,
                 disclaimer=response.disclaimer,

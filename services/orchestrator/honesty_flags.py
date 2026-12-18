@@ -21,7 +21,13 @@ from .guardrails import (
     FIXED_REFUSAL_MESSAGES,
     normalize_safety_text,
 )
-from .models import ADVISORY_DISCLAIMER, CitationMetadata, HonestyFlag
+from .models import (
+    ADVISORY_DISCLAIMER,
+    MODEL_UNAVAILABLE_TEXT,
+    RETRIEVAL_UNAVAILABLE_TEXT,
+    CitationMetadata,
+    HonestyFlag,
+)
 
 REMOVED_UNCITED_DOSE_TEXT = "[Removed: numeric statement without a cited source]"
 REMOVED_UNCITED_TABLE_ROW_TEXT = "| [Removed: numeric statement without a cited source] |"
@@ -159,6 +165,8 @@ _EXPLICIT_ALLOWLIST_TOKENS_RE = re.compile(
 
 _FIXED_SYSTEM_EXEMPT_SOURCES: tuple[str, ...] = (
     ADVISORY_DISCLAIMER,
+    MODEL_UNAVAILABLE_TEXT,
+    RETRIEVAL_UNAVAILABLE_TEXT,
     "Advisory Only (SR-6): Not a substitute for independent clinical judgment.",
     (
         "Advisory Only (SR-6): Cited clinical reference for verified physicians. "

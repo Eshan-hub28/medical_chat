@@ -17,7 +17,9 @@ from orchestrator.retrieval import (  # noqa: E402
     HYBRID_SEARCH_SQL,
     NON_PROD_ENVIRONMENTS,
     AuroraBackend,
+    Candidate,
     KnowledgeBaseWaking,
+    LocalBackend,
     RetrievalConfig,
     RetrievalConfigError,
     build_backend,
@@ -26,7 +28,7 @@ from orchestrator.retrieval import (  # noqa: E402
     search,
     sql_for_psycopg,
 )
-from orchestrator.retriever import HybridRetriever  # noqa: E402
+from orchestrator.retriever import EmbeddingUnavailable, HybridRetriever, embed_query_titan  # noqa: E402
 
 
 class _FakeDatabaseResumingException(Exception):
@@ -218,6 +220,119 @@ def test_aurora_backend_resumes_and_succeeds_or_raises_knowledge_base_waking() -
     assert sum(sleeps_waking) <= 15.0
 
     # Propagates through HybridRetriever without being swallowed as empty citations
-    retriever = HybridRetriever(backend=backend_waking)
+    class _StubEmbedBody:
+        def read(self) -> bytes:
+            import json
+
+            return json.dumps({"embedding": [0.1] * 512}).encode("utf-8")
+
+    class _StubEmbedClient:
+        def invoke_model(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"body": _StubEmbedBody()}
+
+    retriever = HybridRetriever(backend=backend_waking, bedrock_client=_StubEmbedClient())
     with pytest.raises(KnowledgeBaseWaking):
         retriever.retrieve("diabetes dosing")
+
+
+def test_aurora_embedding_failure_raises_and_marks_retrieval_unavailable_while_local_falls_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from botocore.exceptions import ClientError
+
+    aurora_cfg = RetrievalConfig.from_env(
+        backend="aurora",
+        db_cluster_arn="arn:aws:rds:ap-south-1:718205845785:cluster:docpedia",
+        db_secret_arn="arn:aws:secretsmanager:ap-south-1:718205845785:secret:docpedia",
+        db_name="docpedia",
+        environment="chat-dev",
+    )
+
+    class _FailingEmbedClient:
+        def invoke_model(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ClientError(
+                {
+                    "Error": {"Code": "ThrottlingException", "Message": "Embed throttled"},
+                    "ResponseMetadata": {"RetryAttempts": 1},
+                },
+                "InvokeModel",
+            )
+
+    aurora_retriever = HybridRetriever(
+        backend=AuroraBackend(aurora_cfg, rds_client=object()),
+        bedrock_client=_FailingEmbedClient(),
+    )
+    sentinel_query = "SENTINEL-Q-7f3a metformin embedding"
+    with caplog.at_level(logging.WARNING, logger="orchestrator.retriever"):
+        res_sync = aurora_retriever.retrieve(sentinel_query)
+    assert res_sync.db_available is False
+    assert res_sync.citations == []
+    assert res_sync.error == "EmbeddingUnavailable"
+    assert sentinel_query not in caplog.text
+    assert any(
+        "pipeline_degraded stage=embedding error_class=ClientError "
+        "error_code=ThrottlingException retry_attempts=1" in rec.getMessage()
+        for rec in caplog.records
+    )
+
+    # Stream path (retrieve_with_waking_events) also yields db_available=False on error
+    stream_items = list(aurora_retriever.retrieve_with_waking_events(sentinel_query))
+    assert len(stream_items) == 1
+    assert stream_items[0].db_available is False
+    assert stream_items[0].error == "EmbeddingUnavailable"
+
+    # Local backend keeps deterministic hash_embed fallback cleanly
+    local_cfg = RetrievalConfig.from_env(
+        backend="local",
+        database_url="postgresql://user:pw@localhost:5433/docpedia",
+        environment="local",
+    )
+    local_backend = LocalBackend(local_cfg)
+
+    class _StubLocalBackend(LocalBackend):
+        def search(
+            self, query_text: str, query_embedding: Any, k: int, **_kw: Any
+        ) -> list[Candidate]:
+            assert len(query_embedding) == 512
+            return [
+                Candidate(
+                    chunk_id="c_local_1",
+                    source_id="src_local",
+                    source_org="openFDA",
+                    title="Metformin",
+                )
+            ]
+
+    _ = local_backend
+    local_retriever = HybridRetriever(
+        backend=_StubLocalBackend(local_cfg),
+        bedrock_client=_FailingEmbedClient(),
+    )
+    local_res = local_retriever.retrieve(sentinel_query)
+    assert local_res.db_available is True
+    assert [c.chunk_id for c in local_res.citations] == ["c_local_1"]
+
+    # Wrong-size embedding raises EmbeddingUnavailable when raise_on_error=True
+    class _WrongSizeBody:
+        def read(self) -> bytes:
+            return b'{"embedding": [0.1, 0.2]}'
+
+    class _WrongSizeEmbedClient:
+        def invoke_model(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"ResponseMetadata": {"RetryAttempts": 2}, "body": _WrongSizeBody()}
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="orchestrator.retriever"):
+        with pytest.raises(EmbeddingUnavailable):
+            embed_query_titan(
+                sentinel_query,
+                bedrock_client=_WrongSizeEmbedClient(),
+                raise_on_error=True,
+            )
+    msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("bedrock_retried stage=embedding retry_attempts=2" in m for m in msgs)
+    assert any(
+        "pipeline_degraded stage=embedding error_class=InvalidEmbeddingSize "
+        "error_code=none retry_attempts=2" in m
+        for m in msgs
+    )

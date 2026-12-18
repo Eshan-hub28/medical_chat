@@ -3,23 +3,31 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
 
+from .bedrock_config import (
+    build_answer_bedrock_client,
+    build_fast_bedrock_client,
+    log_bedrock_retried_if_any,
+    log_pipeline_degraded,
+)
 from .guardrails import check_input_guardrail, check_red_flags, sanitize_untrusted_text
 from .honesty_flags import (
     SentenceStreamGate,
     check_honesty_flags,
     extract_cited_chunk_ids,
     gate_answer_text,
-    text_has_numeric_content,
 )
 from .models import (
-    ADVISORY_DISCLAIMER,
+    MODEL_UNAVAILABLE_TEXT,
+    RETRIEVAL_UNAVAILABLE_TEXT,
     CitationMetadata,
+    DegradedReason,
     OrchestratorRequest,
     OrchestratorResponse,
     PatientContext,
@@ -27,6 +35,8 @@ from .models import (
     diagnosis_cds_enabled,
 )
 from .retriever import HybridRetriever, RetrievalResult
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_ID = "in.anthropic.claude-haiku-4-5-20251001-v1:0"
 
@@ -113,46 +123,6 @@ def format_patient_context_prompt_block(ctx: PatientContext | None) -> str:
     return f"Patient details entered by the doctor (not verified): {'; '.join(parts)}.\n"
 
 
-def _format_fallback_passage(text: str, chunk_id: str) -> str:
-    """Sentence-safe fallback excerpt (<=260 chars, no mid-number cuts, citation per sentence)."""
-    collapsed = " ".join(text.strip().split())
-    if not collapsed:
-        return f"[{chunk_id}]"
-    sentences = [
-        s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z])", collapsed) if s.strip()
-    ] or [collapsed]
-
-    kept: list[str] = [sentences[0]]
-    total_len = len(sentences[0])
-    for sent in sentences[1:]:
-        candidate_len = total_len + 1 + len(sent)
-        if candidate_len <= 260:
-            kept.append(sent)
-            total_len = candidate_len
-        else:
-            break
-
-    if len(kept) == 1 and len(kept[0]) > 260:
-        first = kept[0]
-        # G5: Cut lands inside this sentence; drop the whole sentence if it has any number/word.
-        if text_has_numeric_content(first):
-            return f"(see source) [{chunk_id}]"
-        prefix = first[:257]
-        last_ws = -1
-        for idx in range(len(prefix) - 1, -1, -1):
-            if prefix[idx].isspace():
-                last_ws = idx
-                break
-        head = (prefix[:last_ws] if last_ws > 0 else prefix).rstrip()
-        tokens = head.split()
-        while tokens and any(ch.isdigit() for ch in tokens[-1]):
-            tokens.pop()
-        head = " ".join(tokens)
-        kept = [f"{head}..."]
-
-    return " ".join(f"{sent} [{chunk_id}]" for sent in kept)
-
-
 def _build_grounded_messages(
     request: OrchestratorRequest,
     citations: list[CitationMetadata],
@@ -229,15 +199,18 @@ class ClinicalOrchestrator:
         )
         self.retriever = retriever or HybridRetriever(aws_region=self.aws_region)
         self._bedrock_client = bedrock_client
+        self._answer_bedrock_client = bedrock_client
+        self._classifier_bedrock_client = bedrock_client
 
-    def _get_bedrock_client(self) -> Any:
-        if self._bedrock_client is None:
-            import boto3  # type: ignore[import-not-found, import-untyped]
+    def _get_answer_bedrock_client(self) -> Any:
+        if self._answer_bedrock_client is None:
+            self._answer_bedrock_client = build_answer_bedrock_client(self.aws_region)
+        return self._answer_bedrock_client
 
-            self._bedrock_client = boto3.client(
-                "bedrock-runtime", region_name=self.aws_region
-            )
-        return self._bedrock_client
+    def _get_classifier_bedrock_client(self) -> Any:
+        if self._classifier_bedrock_client is None:
+            self._classifier_bedrock_client = build_fast_bedrock_client(self.aws_region)
+        return self._classifier_bedrock_client
 
     def classify_query(self, query: str, specialty_hint: str | None = None) -> QueryClassification:
         """Step 3: Query understanding via Haiku 4.5 (with deterministic fallback)."""
@@ -257,7 +230,7 @@ class ClinicalOrchestrator:
             fallback_intent = "drug_info"
 
         try:
-            client = self._get_bedrock_client()
+            client = self._get_classifier_bedrock_client()
             resp = client.converse(
                 modelId=self.fast_model_id,
                 messages=[
@@ -278,6 +251,7 @@ class ClinicalOrchestrator:
                 ],
                 inferenceConfig={"maxTokens": 200, "temperature": 0.0},
             )
+            log_bedrock_retried_if_any(logger, stage="classifier", response=resp)
             text = resp["output"]["message"]["content"][0]["text"]
             m = re.search(r"\{.*\}", text, re.DOTALL)
             if m:
@@ -292,8 +266,13 @@ class ClinicalOrchestrator:
                     calculator_hint=calc_hint,
                     diagnosis_cds_blocked=diagnosis_blocked,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            log_pipeline_degraded(
+                logger,
+                stage="classifier",
+                error_class=type(exc).__name__,
+                exc=exc,
+            )
 
         return QueryClassification(
             intent=fallback_intent,
@@ -303,45 +282,21 @@ class ClinicalOrchestrator:
             diagnosis_cds_blocked=diagnosis_blocked,
         )
 
-    def _fallback_answer(
-        self,
-        citations: list[CitationMetadata],
-        classification: QueryClassification,
-    ) -> str:
-        if not citations:
-            return (
-                "Insufficient evidence in retrieved sources to answer this clinical query. "
-                "Verify clinically against primary guidelines or ensure the corpus database "
-                "is populated."
-            )
-
-        lead = citations[0]
-        lines = [
-            f"**Bottom Line:** Based on retrieved {lead.source_org} ({lead.year or 'n.d.'}) "
-            f"reference material, review the cited passage(s) below [{lead.chunk_id}].",
-        ]
-        if classification.diagnosis_cds_blocked:
-            lines.append(
-                "Note: Autonomous diagnostic/DDx ranking is disabled under current regulatory "
-                "scope (advisory reference only)."
-            )
-        for c in citations[:5]:
-            formatted = _format_fallback_passage(c.text, c.chunk_id)
-            lines.append(f"- [{c.chunk_id}] {c.source_org} — {c.title}: {formatted}")
-        lines.append(ADVISORY_DISCLAIMER)
-        return "\n".join(lines)
+    def _fallback_answer(self) -> str:
+        return MODEL_UNAVAILABLE_TEXT
 
     def _generate_answer_sync(
         self,
         request: OrchestratorRequest,
         citations: list[CitationMetadata],
         classification: QueryClassification,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, bool, DegradedReason | None]:
         if not citations:
             return (
                 "Insufficient evidence in retrieved sources to answer this clinical query. "
                 "Verify clinically against primary guidelines.",
                 False,
+                None,
             )
 
         messages = _build_grounded_messages(
@@ -351,20 +306,33 @@ class ClinicalOrchestrator:
             include_patient_context=self.enable_diagnosis_cds,
         )
         try:
-            client = self._get_bedrock_client()
+            client = self._get_answer_bedrock_client()
             resp = client.converse(
                 modelId=self.answer_model_id,
                 system=[{"text": _GROUNDED_SYSTEM_PROMPT}],
                 messages=messages,
                 inferenceConfig={"maxTokens": 1500, "temperature": 0.1},
             )
+            retries_str = log_bedrock_retried_if_any(logger, stage="answer", response=resp)
             parts = resp["output"]["message"]["content"]
             answer_text = "".join(p.get("text", "") for p in parts).strip()
             if answer_text:
-                return answer_text, False
-        except Exception:
-            pass
-        return self._fallback_answer(citations, classification), True
+                return answer_text, False, None
+            log_pipeline_degraded(
+                logger,
+                stage="answer",
+                error_class="EmptyModelOutput",
+                error_code="none",
+                retry_attempts=retries_str,
+            )
+        except Exception as exc:
+            log_pipeline_degraded(
+                logger,
+                stage="answer",
+                error_class=type(exc).__name__,
+                exc=exc,
+            )
+        return self._fallback_answer(), True, "model_unavailable"
 
     def run(self, request: OrchestratorRequest) -> OrchestratorResponse:
         """Execute full non-streaming pipeline (Steps 1-6)."""
@@ -408,9 +376,24 @@ class ClinicalOrchestrator:
 
         # Step 4: Hybrid retrieval + diversity + 6-tier ordering
         retrieval = self.retriever.retrieve(request.query)
+        if not retrieval.db_available:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            return OrchestratorResponse(
+                answer=RETRIEVAL_UNAVAILABLE_TEXT,
+                red_flag=red_flag,
+                citations=[],
+                cited_chunk_ids=[],
+                retrieved_chunk_ids=[],
+                honesty_flags=[],
+                classification=classification,
+                index_version=retrieval.index_version,
+                latency_ms=latency_ms,
+                fallback_used=True,
+                degraded_reason="retrieval_unavailable",
+            )
 
         # Step 5: Grounded generation (or insufficient-evidence / graceful fallback)
-        raw_answer_text, fallback_used = self._generate_answer_sync(
+        raw_answer_text, fallback_used, degraded_reason = self._generate_answer_sync(
             request, retrieval.citations, classification
         )
         answer_text, gate_flags = gate_answer_text(raw_answer_text, retrieval.citations)
@@ -436,6 +419,7 @@ class ClinicalOrchestrator:
             index_version=retrieval.index_version,
             latency_ms=latency_ms,
             fallback_used=fallback_used,
+            degraded_reason=degraded_reason,
         )
 
     def stream_chat(
@@ -474,6 +458,7 @@ class ClinicalOrchestrator:
                     "latency_ms": int((time.perf_counter() - started) * 1000),
                     "fallback_used": False,
                     "truncated": False,
+                    "degraded_reason": None,
                 },
             }
             return
@@ -499,6 +484,7 @@ class ClinicalOrchestrator:
                     "latency_ms": int((time.perf_counter() - started) * 1000),
                     "fallback_used": False,
                     "truncated": False,
+                    "degraded_reason": None,
                 },
             }
             return
@@ -524,12 +510,33 @@ class ClinicalOrchestrator:
             retrieval = self.retriever.retrieve(request.query)
 
         citations = retrieval.citations
+        if not retrieval.db_available:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            yield {"event": "token", "data": {"text": RETRIEVAL_UNAVAILABLE_TEXT}}
+            yield {"event": "citations", "data": []}
+            yield {"event": "honesty_flags", "data": []}
+            yield {
+                "event": "done",
+                "data": {
+                    "index_version": retrieval.index_version,
+                    "cited_chunk_ids": [],
+                    "retrieved_chunk_ids": [],
+                    "honesty_flags": [],
+                    "intent": classification.intent,
+                    "latency_ms": latency_ms,
+                    "fallback_used": True,
+                    "truncated": False,
+                    "degraded_reason": "retrieval_unavailable",
+                },
+            }
+            return
 
         # Step 5: Sentence-buffered & dose-gated streaming Bedrock converse_stream
         full_chunks: list[str] = []
         gate_flags = []
         fallback_used = False
         truncated = False
+        degraded_reason: DegradedReason | None = None
 
         if not citations:
             msg = (
@@ -540,46 +547,76 @@ class ClinicalOrchestrator:
             yield {"event": "token", "data": {"text": msg}}
         else:
             messages = _build_grounded_messages(
-            request,
-            citations,
-            classification,
-            include_patient_context=self.enable_diagnosis_cds,
-        )
+                request,
+                citations,
+                classification,
+                include_patient_context=self.enable_diagnosis_cds,
+            )
             stream_gate = SentenceStreamGate(citations)
             emitted_any = False
             stream_failed = False
+            stream_retry_attempts = "none"
             try:
-                client = self._get_bedrock_client()
+                client = self._get_answer_bedrock_client()
                 response = client.converse_stream(
                     modelId=self.answer_model_id,
                     system=[{"text": _GROUNDED_SYSTEM_PROMPT}],
                     messages=messages,
                     inferenceConfig={"maxTokens": 1500, "temperature": 0.1},
                 )
+                stream_retry_attempts = log_bedrock_retried_if_any(
+                    logger, stage="answer_stream", response=response
+                )
                 for event in response.get("stream", ()):
                     delta = event.get("contentBlockDelta", {}).get("delta", {})
                     token_text = delta.get("text")
                     if token_text:
                         ready_text = stream_gate.feed(token_text)
-                        if ready_text:
+                        if ready_text and (emitted_any or ready_text.strip()):
                             emitted_any = True
                             full_chunks.append(ready_text)
                             yield {"event": "token", "data": {"text": ready_text}}
                 tail_text = stream_gate.flush()
-                if tail_text:
+                if tail_text and (emitted_any or tail_text.strip()):
                     emitted_any = True
                     full_chunks.append(tail_text)
                     yield {"event": "token", "data": {"text": tail_text}}
                 gate_flags = list(stream_gate.flags)
-            except Exception:
+            except Exception as exc:
                 stream_failed = True
                 if emitted_any:
                     truncated = True
+                    degraded_reason = "model_interrupted"
                     gate_flags = list(stream_gate.flags)
+                    log_pipeline_degraded(
+                        logger,
+                        stage="answer_stream_mid",
+                        error_class=type(exc).__name__,
+                        exc=exc,
+                    )
+                else:
+                    degraded_reason = "model_unavailable"
+                    log_pipeline_degraded(
+                        logger,
+                        stage="answer_stream",
+                        error_class=type(exc).__name__,
+                        exc=exc,
+                    )
+
+            if not emitted_any and not stream_failed:
+                degraded_reason = "model_unavailable"
+                log_pipeline_degraded(
+                    logger,
+                    stage="answer_stream",
+                    error_class="EmptyModelOutput",
+                    error_code="none",
+                    retry_attempts=stream_retry_attempts,
+                )
 
             if not emitted_any and (stream_failed or not full_chunks):
                 fallback_used = True
-                fb_raw = self._fallback_answer(citations, classification)
+                degraded_reason = "model_unavailable"
+                fb_raw = self._fallback_answer()
                 fb_gated, gate_flags = gate_answer_text(fb_raw, citations)
                 full_chunks = [fb_gated]
                 yield {"event": "token", "data": {"text": fb_gated}}
@@ -612,5 +649,6 @@ class ClinicalOrchestrator:
                 "latency_ms": latency_ms,
                 "fallback_used": fallback_used,
                 "truncated": truncated,
+                "degraded_reason": degraded_reason,
             },
         }

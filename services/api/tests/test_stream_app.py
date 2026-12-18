@@ -22,7 +22,7 @@ _SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(_SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(_SERVICES_ROOT))
 
-from orchestrator.models import CitationMetadata  # noqa: E402
+from orchestrator.models import RETRIEVAL_UNAVAILABLE_TEXT, CitationMetadata  # noqa: E402
 from orchestrator.pipeline import ClinicalOrchestrator  # noqa: E402
 from orchestrator.retrieval import KnowledgeBaseWaking  # noqa: E402
 from orchestrator.retriever import HybridRetriever  # noqa: E402
@@ -309,3 +309,49 @@ def test_stream_app_waking_emits_status_and_error_without_hanging(tmp_path: Path
     events = _parse_sse(resp.text)
     assert events[0] == ("status", {"state": "waking", "elapsed_s": 0})
     assert events[-1] == ("error", {"error": "knowledge_base_waking"})
+
+
+def test_stream_app_passes_through_degraded_reason_on_done(tmp_path: Path) -> None:
+    repo = SqliteDoctorAuthRepository(str(tmp_path / "stream_deg.db"))
+    repo.submit_verification(
+        sub="doc-sd1",
+        email="doc@h.in",
+        full_name="Dr. S",
+        nmc_registration_no="NMC-1",
+        state_medical_council="KMC",
+        specialty="Medicine",
+    )
+    repo.apply_decision(
+        target_sub="doc-sd1",
+        reviewer_sub="admin-1",
+        decision="VERIFIED",
+        reason="ok",
+    )
+
+    from app.auth import get_current_doctor
+    from app.models import DoctorIdentity
+
+    def _db_down(_q: str, _l: int) -> Any:
+        raise RuntimeError("aurora_error_detail")
+
+    app = create_stream_app(
+        Settings(),
+        repository=repo,
+        orchestrator=ClinicalOrchestrator(
+            retriever=HybridRetriever(candidate_fetcher=_db_down),
+            bedrock_client=_MockBedrock(),
+        ),
+    )
+    app.dependency_overrides[get_current_doctor] = lambda: DoctorIdentity(
+        sub="doc-sd1", email="doc@h.in", groups=["VerifiedDoctor"]
+    )
+    client = TestClient(app)
+
+    resp = client.post("/api/chat/stream", json={"query": "Metformin dose"})
+    assert resp.status_code == 200
+    events = _parse_sse(resp.text)
+    tokens = [d["text"] for name, d in events if name == "token"]
+    done = [d for name, d in events if name == "done"][0]
+    assert tokens == [RETRIEVAL_UNAVAILABLE_TEXT]
+    assert done["fallback_used"] is True
+    assert done["degraded_reason"] == "retrieval_unavailable"

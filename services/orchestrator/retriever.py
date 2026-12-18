@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -14,6 +15,11 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from .bedrock_config import (
+    build_fast_bedrock_client,
+    log_bedrock_retried_if_any,
+    log_pipeline_degraded,
+)
 from .models import CitationMetadata
 from .retrieval import (
     DEFAULT_LOCAL_DATABASE_URL,
@@ -36,6 +42,15 @@ DEFAULT_EMBEDDING_MODEL_ID = "amazon.titan-embed-text-v2:0"
 EMBEDDING_DIM = 512
 
 _TOKEN_RE = re.compile(r"[a-z0-9]{2,}")
+logger = logging.getLogger(__name__)
+
+
+class EmbeddingUnavailable(RuntimeError):
+    """Raised when cloud Bedrock embedding fails on the Aurora backend."""
+
+    def __init__(self, error_class: str = "EmbeddingUnavailable") -> None:
+        self.error_class = error_class
+        super().__init__(error_class)
 
 
 @dataclass(frozen=True)
@@ -86,26 +101,45 @@ def embed_query_titan(
     region_name: str = "ap-south-1",
     model_id: str = DEFAULT_EMBEDDING_MODEL_ID,
     bedrock_client: Any | None = None,
+    raise_on_error: bool = False,
 ) -> list[float]:
     """Embed query text using Bedrock Titan Text Embeddings v2 (512-dim)."""
     try:
-        if bedrock_client is None:
-            import boto3  # type: ignore[import-not-found, import-untyped]
-
-            bedrock_client = boto3.client("bedrock-runtime", region_name=region_name)
+        client = bedrock_client or build_fast_bedrock_client(region_name)
         body = json.dumps({"inputText": query, "dimensions": EMBEDDING_DIM, "normalize": True})
-        response = bedrock_client.invoke_model(
+        response = client.invoke_model(
             modelId=model_id,
             contentType="application/json",
             accept="application/json",
             body=body,
         )
+        retries_str = log_bedrock_retried_if_any(
+            logger, stage="embedding", response=response
+        )
         payload = json.loads(response["body"].read().decode("utf-8"))
         embedding = payload.get("embedding")
         if isinstance(embedding, list) and len(embedding) == EMBEDDING_DIM:
             return [float(x) for x in embedding]
-    except Exception:
-        pass
+        log_pipeline_degraded(
+            logger,
+            stage="embedding",
+            error_class="InvalidEmbeddingSize",
+            error_code="none",
+            retry_attempts=retries_str,
+        )
+        if raise_on_error:
+            raise EmbeddingUnavailable("InvalidEmbeddingSize")
+    except EmbeddingUnavailable:
+        raise
+    except Exception as exc:
+        log_pipeline_degraded(
+            logger,
+            stage="embedding",
+            error_class=type(exc).__name__,
+            exc=exc,
+        )
+        if raise_on_error:
+            raise EmbeddingUnavailable(type(exc).__name__) from exc
     return hash_embed(query)
 
 
@@ -225,12 +259,25 @@ class HybridRetriever:
                 raw_candidates, index_version = self._query_via_retrieval(query)
         except (KnowledgeBaseWaking, RetrievalConfigError):
             raise
-        except Exception as exc:
+        except EmbeddingUnavailable as exc:
             return RetrievalResult(
                 citations=[],
                 index_version="unavailable",
                 db_available=False,
-                error=str(exc),
+                error=type(exc).__name__,
+            )
+        except Exception as exc:
+            log_pipeline_degraded(
+                logger,
+                stage="retrieval",
+                error_class=type(exc).__name__,
+                exc=exc,
+            )
+            return RetrievalResult(
+                citations=[],
+                index_version="unavailable",
+                db_available=False,
+                error=type(exc).__name__,
             )
 
         selected = diversify_and_order_citations(
@@ -253,6 +300,7 @@ class HybridRetriever:
             region_name=self.aws_region,
             model_id=self.embedding_model_id,
             bedrock_client=self._bedrock_client,
+            raise_on_error=isinstance(self._backend, AuroraBackend),
         )
 
         rows = retrieval_search(
@@ -282,12 +330,22 @@ class HybridRetriever:
         if self._candidate_fetcher is None:
             if self._backend is None:
                 self._backend = self._build_configured_backend()
-            embedding = embed_query_titan(
-                query,
-                region_name=self.aws_region,
-                model_id=self.embedding_model_id,
-                bedrock_client=self._bedrock_client,
-            )
+            try:
+                embedding = embed_query_titan(
+                    query,
+                    region_name=self.aws_region,
+                    model_id=self.embedding_model_id,
+                    bedrock_client=self._bedrock_client,
+                    raise_on_error=isinstance(self._backend, AuroraBackend),
+                )
+            except EmbeddingUnavailable as exc:
+                yield RetrievalResult(
+                    citations=[],
+                    index_version="unavailable",
+                    db_available=False,
+                    error=type(exc).__name__,
+                )
+                return
 
         started = clock_fn()
         while True:
@@ -334,11 +392,17 @@ class HybridRetriever:
                 if not isinstance(exc, KnowledgeBaseWaking) and not is_database_resuming_error(
                     exc
                 ):
+                    log_pipeline_degraded(
+                        logger,
+                        stage="retrieval",
+                        error_class=type(exc).__name__,
+                        exc=exc,
+                    )
                     yield RetrievalResult(
                         citations=[],
                         index_version="unavailable",
                         db_available=False,
-                        error=str(exc),
+                        error=type(exc).__name__,
                     )
                     return
 

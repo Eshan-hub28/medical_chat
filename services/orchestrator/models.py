@@ -22,6 +22,20 @@ ADVISORY_DISCLAIMER = (
     "It is an advisory aid — not a substitute for independent clinical judgment, physical "
     "examination, or institutional protocols."
 )
+MODEL_UNAVAILABLE_TEXT = (
+    "DocPedia could not write an answer right now because of a technical problem. "
+    "No clinical information is shown for this question. Please try again in a minute."
+)
+RETRIEVAL_UNAVAILABLE_TEXT = (
+    "DocPedia could not search its library right now because of a technical problem. "
+    "This does not mean that no evidence exists. Please try again in a minute."
+)
+
+DegradedReason = Literal[
+    "model_unavailable",
+    "model_interrupted",
+    "retrieval_unavailable",
+]
 
 
 class CitationMetadata(BaseModel):
@@ -155,6 +169,7 @@ class OrchestratorResponse(BaseModel):
     index_version: str = "pgvector-v1"
     latency_ms: int = 0
     fallback_used: bool = False
+    degraded_reason: DegradedReason | None = None
     conv_id: str | None = None
     history_saved: bool = False
     disclaimer: str = ADVISORY_DISCLAIMER

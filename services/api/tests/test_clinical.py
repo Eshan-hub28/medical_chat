@@ -22,7 +22,11 @@ _SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(_SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(_SERVICES_ROOT))
 
-from orchestrator.models import CitationMetadata  # noqa: E402
+from orchestrator.models import (  # noqa: E402
+    MODEL_UNAVAILABLE_TEXT,
+    RETRIEVAL_UNAVAILABLE_TEXT,
+    CitationMetadata,
+)
 from orchestrator.pipeline import ClinicalOrchestrator  # noqa: E402
 from orchestrator.retriever import HybridRetriever  # noqa: E402
 
@@ -2016,3 +2020,94 @@ def test_p0b_failing_gen_close_preserves_cancelled_error_and_records_one_aborted
     assert [(e.event_type, e.reason_code, e.route_code) for e in events] == [
         ("CLINICAL_STREAM_ABORTED", "client_disconnect", "chat_stream")
     ]
+
+
+def test_d059_clinical_chat_passes_through_degraded_reason_json_and_sse(
+    tmp_path: Path,
+) -> None:
+    repo = SqliteDoctorAuthRepository(str(tmp_path / "degraded.db"))
+    sub = "doc-deg-1"
+    identity = DoctorIdentity(
+        sub=sub,
+        email="doc@hospital.in",
+        full_name="Dr. Priya Nair",
+        groups=["VerifiedDoctor"],
+    )
+    repo.submit_verification(
+        sub=sub,
+        email=identity.email,
+        full_name="Dr. Priya Nair",
+        nmc_registration_no="KMC-99881",
+        state_medical_council="Karnataka Medical Council",
+        specialty="Internal Medicine",
+    )
+    repo.apply_decision(
+        target_sub=sub,
+        reviewer_sub="reviewer-1",
+        decision="VERIFIED",
+        reason="Verified",
+    )
+
+    class _ModelFailBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}}
+            raise RuntimeError("Bedrock throttled")
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("Bedrock stream down")
+
+    chunk = CitationMetadata(
+        chunk_id="c_1",
+        source_id="src_1",
+        source_org="openFDA",
+        title="Metformin",
+        year=2024,
+        evidence_tier=1,
+        text="Max 2000 mg daily.",
+    )
+    orch_model_fail = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: ([chunk], "idx-1")),
+        bedrock_client=_ModelFailBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    app = create_app(Settings(), repository=repo, orchestrator=orch_model_fail)
+    app.dependency_overrides[get_current_doctor] = lambda: identity
+    client = TestClient(app)
+
+    json_resp = client.post("/clinical/chat", json={"query": "Metformin dose", "stream": False})
+    assert json_resp.status_code == 200
+    body = json_resp.json()
+    assert body["answer"] == MODEL_UNAVAILABLE_TEXT
+    assert body["fallback_used"] is True
+    assert body["degraded_reason"] == "model_unavailable"
+
+    sse_resp = client.post("/clinical/chat", json={"query": "Metformin dose", "stream": True})
+    assert sse_resp.status_code == 200
+    done_blocks = [
+        json.loads(line.split("data:", 1)[1].strip())
+        for blk in sse_resp.text.strip().split("\n\n")
+        if "event: done" in blk
+        for line in blk.splitlines()
+        if line.startswith("data:")
+    ]
+    assert len(done_blocks) == 1
+    assert done_blocks[0]["degraded_reason"] == "model_unavailable"
+    assert done_blocks[0]["fallback_used"] is True
+
+    def _broken_db(_q: str, _k: int) -> Any:
+        raise ConnectionError("db offline")
+
+    orch_db_fail = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=_broken_db),
+        bedrock_client=_ModelFailBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    app_db = create_app(Settings(), repository=repo, orchestrator=orch_db_fail)
+    app_db.dependency_overrides[get_current_doctor] = lambda: identity
+    db_resp = TestClient(app_db).post(
+        "/clinical/chat", json={"query": "Metformin dose", "stream": False}
+    )
+    assert db_resp.status_code == 200
+    assert db_resp.json()["answer"] == RETRIEVAL_UNAVAILABLE_TEXT
+    assert db_resp.json()["degraded_reason"] == "retrieval_unavailable"

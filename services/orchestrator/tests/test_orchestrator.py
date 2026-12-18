@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Any
 
 import pytest
+from botocore.exceptions import ClientError
+from orchestrator.bedrock_config import ANSWER_BEDROCK_CONFIG, FAST_BEDROCK_CONFIG
 from orchestrator.guardrails import (
     FIXED_RED_FLAG_BANNERS,
     FIXED_REFUSAL_MESSAGES,
@@ -20,10 +24,11 @@ from orchestrator.honesty_flags import (
     check_honesty_flags,
     extract_cited_chunk_ids,
     gate_answer_text,
-    split_sentences,
 )
 from orchestrator.models import (
     ADVISORY_DISCLAIMER,
+    MODEL_UNAVAILABLE_TEXT,
+    RETRIEVAL_UNAVAILABLE_TEXT,
     CitationMetadata,
     OrchestratorRequest,
     PatientContext,
@@ -32,7 +37,6 @@ from orchestrator.models import (
 from orchestrator.pipeline import (
     _GROUNDED_SYSTEM_PROMPT,
     ClinicalOrchestrator,
-    _format_fallback_passage,
     _truthy_env,
 )
 from orchestrator.retrieval import KnowledgeBaseWaking
@@ -264,7 +268,9 @@ def test_orchestrator_diagnosis_cds_flag_and_db_unavailable_fallback() -> None:
         OrchestratorRequest(query="What is the differential diagnosis for acute chest tightness?")
     )
     assert res.classification.diagnosis_cds_blocked is True
-    assert "Insufficient evidence in retrieved sources" in res.answer
+    assert res.answer == RETRIEVAL_UNAVAILABLE_TEXT
+    assert res.fallback_used is True
+    assert res.degraded_reason == "retrieval_unavailable"
     assert res.index_version == "unavailable"
 
 
@@ -938,73 +944,6 @@ def test_d041_cited_sentence_exempt_system_texts_and_fallback_parity() -> None:
     assert fb_flags == []
 
 
-def test_gap32_fallback_answer_never_splits_numbers_and_cites_every_sentence() -> None:
-    import re
-
-    pad = ("alpha " * 42).strip()  # 251 chars; 1 space + "500 mg" sits across index 252..258
-    source_sentence = (
-        f"{pad} 500 mg once daily is recommended for hepatic safety in adults with normal kidneys."
-    )
-    assert source_sentence[252:258] == "500 mg"
-
-    multi_sentence = (
-        "Avoid below eGFR 30 mL/min. Monitor potassium closely. Check baseline renal function."
-    )
-    chunks = [
-        _chunk("c-boundary", source_org="openFDA", text=source_sentence),
-        _chunk("c-multi", source_org="ICMR", text=multi_sentence),
-    ]
-    orch = ClinicalOrchestrator(
-        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-fb")),
-        bedrock_client=object(),
-        enable_diagnosis_cds=False,
-    )
-    res = orch.run(OrchestratorRequest(query="Metformin hepatic safety", stream=False))
-    assert res.fallback_used is True
-    assert REMOVED_UNCITED_DOSE_TEXT not in res.answer
-
-    # Every numeric token in fallback excerpt lines must appear as a whole token in source text
-    source_all = f"{source_sentence} {multi_sentence} 2024"
-    source_digit_tokens = set(re.findall(r"\b\d+(?:\.\d+)?\b", source_all))
-    bullet_lines = [line for line in res.answer.splitlines() if line.startswith("- ")]
-    assert len(bullet_lines) == 2
-    for bullet in bullet_lines:
-        body = bullet.split(": ", 1)[1]
-        clean_body = body.replace("[c-boundary]", "").replace("[c-multi]", "")
-        for num_tok in re.findall(r"\b\d+(?:\.\d+)?\b", clean_body):
-            assert num_tok in source_digit_tokens, f"Truncated number token {num_tok} in: {bullet}"
-
-    # Also verify exact-boundary split where "500" straddles index 257 ("50" before, "0" after)
-    pad255 = ("word " * 51).strip()  # 254 chars; "500 mg" sits at 255..261 (straddling 257!)
-    straddle_sentence = (
-        f"{pad255} 500 mg daily is contraindicated when hepatic insufficiency develops."
-    )
-    assert straddle_sentence[255:261] == "500 mg"
-    orch_straddle = ClinicalOrchestrator(
-        retriever=HybridRetriever(
-            candidate_fetcher=lambda _q, _k: (
-                [_chunk("c-straddle", source_org="openFDA", text=straddle_sentence)],
-                "idx-fb",
-            )
-        ),
-        bedrock_client=object(),
-        enable_diagnosis_cds=False,
-    )
-    res_straddle = orch_straddle.run(OrchestratorRequest(query="Hepatic dosing", stream=False))
-    assert "50..." not in res_straddle.answer
-    for num_tok in re.findall(r"\b\d+(?:\.\d+)?\b", res_straddle.answer):
-        assert num_tok in {"2024"}
-
-    # No sentence in fallback output lacks a citation (and check_honesty_flags stays clean)
-    for sent in split_sentences(res.answer):
-        if sent in ADVISORY_DISCLAIMER:
-            continue
-        assert ("[c-boundary]" in sent) or ("[c-multi]" in sent), (
-            f"Uncited fallback sentence: {sent}"
-        )
-    assert res.honesty_flags == []
-
-
 def test_d041_patient_context_prompt_isolation_when_enabled() -> None:
     seen_classify_queries: list[str] = []
     seen_retriever_queries: list[str] = []
@@ -1188,17 +1127,6 @@ def test_f7_diagnosis_cds_enabled_strict_parser(
     assert _truthy_env("ENABLE_DIAGNOSIS_CDS", default=False) is expected
 
 
-def test_f9_fallback_cut_drops_multiple_trailing_digit_tokens() -> None:
-    prefix = "alpha " * 40 + "limits of "  # 250 chars
-    text = f"{prefix}1 000 mg maximum daily dose must not be exceeded in cirrhosis."
-    assert len(prefix) == 250
-    assert text[250:258] == "1 000 mg"
-    formatted = _format_fallback_passage(text, "c1")
-    assert formatted == "(see source) [c1]"
-    assert " 1" not in formatted.replace("[c1]", "")
-    assert "000" not in formatted
-
-
 @pytest.mark.parametrize(
     ("sentence", "should_remove", "expected_cited"),
     [
@@ -1272,64 +1200,6 @@ def test_g3_g4_unicode_normalization_and_cyp_allowlist_removed(sentence: str) ->
     assert gated_stream == REMOVED_UNCITED_DOSE_TEXT
     assert [f.flag_type for f in flags_sync] == ["uncited_dose_removed"]
     assert [f.flag_type for f in flags_stream] == ["uncited_dose_removed"]
-
-
-@pytest.mark.parametrize(
-    "phrase",
-    [
-        "give five hundred mg daily",
-        "start 0.5 to 1 mg/kg",
-        "usual dose 500 mg up to 2000 mg",
-    ],
-)
-def test_g5_fallback_mid_sentence_cut_with_numbers_drops_whole_sentence(phrase: str) -> None:
-    # Place the phrase right across index 260 so a blind cut lands inside it.
-    prefix = ("clinical background word " * 10)[:248]
-    text = f"{prefix} {phrase} with close monitoring of renal function."
-    assert len(text) > 260
-    formatted = _format_fallback_passage(text, "c1")
-    assert formatted == "(see source) [c1]"
-    formatted_body = formatted.replace("[c1]", "")
-    for fragment in phrase.split():
-        if fragment.lower() not in {"to", "up"}:
-            assert fragment not in formatted_body
-
-
-@pytest.mark.parametrize(
-    ("lead_sentence", "expected_cap"),
-    [
-        ("Give 15 mg/kg (max. 1 g) every 6 hours around the clock.", "max. 1 g"),
-        ("Adults: 1 g q6h; max. 4 g/day in healthy adults with normal liver.", "max. 4 g/day"),
-        ("Give 500 mg vs. 1 g depending on weight in acute presentations.", "vs. 1 g"),
-        ("Start 0.5 mg/kg/day, approx. 40 mg in adults on maintenance.", "approx. 40 mg"),
-        ("Give 2 mg/kg, i.e. 140 mg for a 70 kg adult once daily.", "i.e. 140 mg"),
-    ],
-)
-def test_h1_fallback_split_preserves_abbreviations_with_cap_or_drops_sentence(
-    lead_sentence: str, expected_cap: str
-) -> None:
-    trailing = (" Additional monitoring guidance for hepatic and renal follow-up." * 5).strip()
-    passage_with_tail = f"{lead_sentence} {trailing}"
-    assert len(passage_with_tail) > 260
-    formatted_short_lead = _format_fallback_passage(passage_with_tail, "src-c1")
-    assert not any(
-        formatted_short_lead.endswith(bad_suffix)
-        for bad_suffix in ("max. [", "vs. [", "approx. [", "i.e. [")
-    )
-    assert (
-        f"{lead_sentence} [src-c1]" in formatted_short_lead
-        or formatted_short_lead == "(see source) [src-c1]"
-    )
-    assert expected_cap in formatted_short_lead
-
-    # Also test when the single sentence itself is >260 chars: becomes "(see source) [src-c1]"
-    long_single = f"{lead_sentence[:-1]} " + ("with careful clinical review of renal status " * 6)
-    long_single = f"{long_single.strip()}."
-    assert len(long_single) > 260
-    formatted_long_single = _format_fallback_passage(long_single, "src-c1")
-    for bad_suffix in ("max. [", "vs. [", "approx. [", "i.e. ["):
-        assert not formatted_long_single.endswith(bad_suffix)
-    assert formatted_long_single == "(see source) [src-c1]"
 
 
 @pytest.mark.parametrize(
@@ -1482,3 +1352,364 @@ def test_c1_citations_subset_and_gate_uses_full_retrieved() -> None:
     assert cite_events_none == [[]]
     assert done_none["cited_chunk_ids"] == []
     assert done_none["retrieved_chunk_ids"] == ["c1", "c2"]
+
+
+# --- D-059 Honest Fallback, Error-Class Logging, and Bounded Retries ---
+
+_SENTINEL_QUERY = "SENTINEL-Q-7f3a metformin dosing"
+
+
+def _warning_messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize("text", [MODEL_UNAVAILABLE_TEXT, RETRIEVAL_UNAVAILABLE_TEXT])
+def test_d059_new_system_texts_pass_gate_and_honesty_with_zero_flags(text: str) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    sync_out, sync_flags = gate_answer_text(text, chunks)
+    stream_out, stream_flags = _stream_char_by_char(text, chunks)
+    assert sync_out == text
+    assert stream_out == text
+    assert sync_flags == []
+    assert stream_flags == []
+    assert check_honesty_flags(text, chunks) == []
+
+
+def test_d059_stream_empty_output_degrades_with_empty_model_output(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+
+    class _EmptyStreamBedrock:
+        def converse(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}}
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "ResponseMetadata": {"RetryAttempts": 1},
+                "stream": [{"contentBlockDelta": {"delta": {"text": "   "}}}],
+            }
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_EmptyStreamBedrock(),
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        events = list(orch.stream_chat(OrchestratorRequest(query=_SENTINEL_QUERY)))
+    tok = "".join(e["data"]["text"] for e in events if e["event"] == "token")
+    done = [e["data"] for e in events if e["event"] == "done"][0]
+    assert tok == MODEL_UNAVAILABLE_TEXT
+    assert done["fallback_used"] is True
+    assert done["degraded_reason"] == "model_unavailable"
+    assert _SENTINEL_QUERY not in caplog.text
+    assert any(
+        "pipeline_degraded stage=answer_stream error_class=EmptyModelOutput "
+        "error_code=none retry_attempts=1" in m
+        for m in _warning_messages(caplog)
+    )
+
+
+def test_d059_converse_throttling_and_empty_output_degrade_without_leaking_query(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+
+    class _ThrottledAnswerBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {
+                    "output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}
+                }
+            raise ClientError(
+                {
+                    "Error": {"Code": "ThrottlingException", "Message": "Too many tokens"},
+                    "ResponseMetadata": {"RetryAttempts": 2},
+                },
+                "Converse",
+            )
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_ThrottledAnswerBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        res = orch.run(OrchestratorRequest(query=_SENTINEL_QUERY, stream=False))
+
+    assert res.answer == MODEL_UNAVAILABLE_TEXT
+    assert res.fallback_used is True
+    assert res.degraded_reason == "model_unavailable"
+    assert res.honesty_flags == []
+    assert _SENTINEL_QUERY not in caplog.text
+    assert "Too many tokens" not in caplog.text
+    msgs = _warning_messages(caplog)
+    assert any(
+        "pipeline_degraded stage=answer error_class=ClientError "
+        "error_code=ThrottlingException retry_attempts=2" in m
+        for m in msgs
+    )
+
+    caplog.clear()
+
+    class _EmptyAnswerBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {
+                    "output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}
+                }
+            return {
+                "ResponseMetadata": {"RetryAttempts": 0},
+                "output": {"message": {"content": [{"text": "   "}]}},
+            }
+
+    orch_empty = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_EmptyAnswerBedrock(),
+        enable_diagnosis_cds=False,
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        res_empty = orch_empty.run(OrchestratorRequest(query=_SENTINEL_QUERY, stream=False))
+
+    assert res_empty.answer == MODEL_UNAVAILABLE_TEXT
+    assert res_empty.fallback_used is True
+    assert res_empty.degraded_reason == "model_unavailable"
+    assert _SENTINEL_QUERY not in caplog.text
+    assert any(
+        "pipeline_degraded stage=answer error_class=EmptyModelOutput "
+        "error_code=none retry_attempts=none" in m
+        for m in _warning_messages(caplog)
+    )
+
+
+def test_d059_stream_failures_before_and_after_tokens_and_empty_stream(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+
+    # 1. converse_stream raises at call time
+    class _CallFailStreamBedrock:
+        def converse(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}}
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            raise ClientError(
+                {
+                    "Error": {"Code": "ServiceUnavailableException", "Message": "Down"},
+                    "ResponseMetadata": {"RetryAttempts": 2},
+                },
+                "ConverseStream",
+            )
+
+    orch_call_fail = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_CallFailStreamBedrock(),
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        ev1 = list(orch_call_fail.stream_chat(OrchestratorRequest(query=_SENTINEL_QUERY)))
+    tok1 = "".join(e["data"]["text"] for e in ev1 if e["event"] == "token")
+    done1 = [e["data"] for e in ev1 if e["event"] == "done"][0]
+    assert tok1 == MODEL_UNAVAILABLE_TEXT
+    assert done1["fallback_used"] is True
+    assert done1["truncated"] is False
+    assert done1["degraded_reason"] == "model_unavailable"
+    assert _SENTINEL_QUERY not in caplog.text
+    assert any(
+        "pipeline_degraded stage=answer_stream error_class=ClientError "
+        "error_code=ServiceUnavailableException retry_attempts=2" in m
+        for m in _warning_messages(caplog)
+    )
+
+    # 2. Stream iteration fails before first emitted sentence
+    caplog.clear()
+
+    def _pre_token_fail_iter() -> Any:
+        yield {"contentBlockDelta": {"delta": {"text": "Incomplete sentence"}}}
+        raise TimeoutError("Read timed out")
+
+    class _PreFailStreamBedrock(_CallFailStreamBedrock):
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"stream": _pre_token_fail_iter()}
+
+    orch_pre = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_PreFailStreamBedrock(),
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        ev2 = list(orch_pre.stream_chat(OrchestratorRequest(query=_SENTINEL_QUERY)))
+    tok2 = "".join(e["data"]["text"] for e in ev2 if e["event"] == "token")
+    done2 = [e["data"] for e in ev2 if e["event"] == "done"][0]
+    assert tok2 == MODEL_UNAVAILABLE_TEXT
+    assert done2["fallback_used"] is True
+    assert done2["truncated"] is False
+    assert done2["degraded_reason"] == "model_unavailable"
+    assert _SENTINEL_QUERY not in caplog.text
+    assert any(
+        "pipeline_degraded stage=answer_stream error_class=TimeoutError" in m
+        for m in _warning_messages(caplog)
+    )
+
+    # 3. Stream iteration fails AFTER emitted tokens -> model_interrupted, truncated, no 2nd answer
+    caplog.clear()
+
+    def _mid_token_fail_iter() -> Any:
+        yield {"contentBlockDelta": {"delta": {"text": "Metformin 500 mg daily [c1]. "}}}
+        yield {"contentBlockDelta": {"delta": {"text": "Give 999 mg"}}}
+        raise RuntimeError("Mid-stream connection drop")
+
+    class _MidFailStreamBedrock(_CallFailStreamBedrock):
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"stream": _mid_token_fail_iter()}
+
+    orch_mid = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_MidFailStreamBedrock(),
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        ev3 = list(orch_mid.stream_chat(OrchestratorRequest(query=_SENTINEL_QUERY)))
+    tok3 = "".join(e["data"]["text"] for e in ev3 if e["event"] == "token")
+    done3 = [e["data"] for e in ev3 if e["event"] == "done"][0]
+    assert tok3 == "Metformin 500 mg daily [c1]. "
+    assert MODEL_UNAVAILABLE_TEXT not in tok3
+    assert done3["truncated"] is True
+    assert done3["fallback_used"] is False
+    assert done3["degraded_reason"] == "model_interrupted"
+    assert _SENTINEL_QUERY not in caplog.text
+    assert "Mid-stream connection drop" not in caplog.text
+    assert any(
+        "pipeline_degraded stage=answer_stream_mid error_class=RuntimeError" in m
+        for m in _warning_messages(caplog)
+    )
+
+
+def test_d059_classifier_failure_and_bedrock_retried_logging(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+
+    class _ClassifierFailAnswerRetryBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                raise RuntimeError("classifier down details")
+            return {
+                "ResponseMetadata": {"RetryAttempts": 2},
+                "output": {"message": {"content": [{"text": "Use metformin 500 mg [c1]."}]}},
+            }
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "ResponseMetadata": {"RetryAttempts": 2},
+                "stream": [
+                    {"contentBlockDelta": {"delta": {"text": "Use metformin 500 mg [c1]."}}}
+                ],
+            }
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-1")),
+        bedrock_client=_ClassifierFailAnswerRetryBedrock(),
+    )
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        res = orch.run(OrchestratorRequest(query=_SENTINEL_QUERY, stream=False))
+
+    assert res.classification.intent == "drug_info"
+    assert res.degraded_reason is None
+    assert _SENTINEL_QUERY not in caplog.text
+    assert "classifier down details" not in caplog.text
+    msgs = _warning_messages(caplog)
+    assert any("pipeline_degraded stage=classifier error_class=RuntimeError" in m for m in msgs)
+    assert any("bedrock_retried stage=answer retry_attempts=2" in m for m in msgs)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        list(orch.stream_chat(OrchestratorRequest(query=_SENTINEL_QUERY)))
+    assert any(
+        "bedrock_retried stage=answer_stream retry_attempts=2" in m
+        for m in _warning_messages(caplog)
+    )
+
+
+def test_d059_retriever_failure_skips_model_and_reports_retrieval_unavailable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    model_calls: list[dict[str, Any]] = []
+
+    class _SpyBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"drug_info"}'}]}}}
+            model_calls.append(kwargs)
+            return {"output": {"message": {"content": [{"text": "Should not be called"}]}}}
+
+        def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+            model_calls.append(kwargs)
+            return {"stream": []}
+
+    def _broken(_q: str, _k: int) -> tuple[list[CitationMetadata], str]:
+        raise RuntimeError("postgresql://secret_host:5432 connection failed")
+
+    retriever = HybridRetriever(candidate_fetcher=_broken)
+    with caplog.at_level(logging.WARNING, logger="orchestrator"):
+        raw_res = retriever.retrieve(_SENTINEL_QUERY)
+    assert raw_res.db_available is False
+    assert raw_res.error == "RuntimeError"
+    assert "secret_host" not in caplog.text
+
+    orch = ClinicalOrchestrator(retriever=retriever, bedrock_client=_SpyBedrock())
+    res = orch.run(OrchestratorRequest(query=_SENTINEL_QUERY, stream=False))
+    assert res.answer == RETRIEVAL_UNAVAILABLE_TEXT
+    assert res.citations == []
+    assert res.fallback_used is True
+    assert res.degraded_reason == "retrieval_unavailable"
+    assert model_calls == []
+
+    events = list(orch.stream_chat(OrchestratorRequest(query=_SENTINEL_QUERY)))
+    tok = "".join(e["data"]["text"] for e in events if e["event"] == "token")
+    done = [e["data"] for e in events if e["event"] == "done"][0]
+    assert tok == RETRIEVAL_UNAVAILABLE_TEXT
+    assert done["fallback_used"] is True
+    assert done["degraded_reason"] == "retrieval_unavailable"
+    assert model_calls == []
+
+
+def test_d059_bedrock_config_applied_to_answer_classifier_and_embedding_clients(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from orchestrator.retriever import embed_query_titan
+
+    created: list[dict[str, Any]] = []
+
+    class _StubBedrock:
+        def invoke_model(self, **_kwargs: Any) -> dict[str, Any]:
+            raise RuntimeError("offline")
+
+    def _fake_boto_client(service_name: str, **kwargs: Any) -> Any:
+        created.append({"service": service_name, **kwargs})
+        return _StubBedrock()
+
+    monkeypatch.setattr("boto3.client", _fake_boto_client)
+
+    orch = ClinicalOrchestrator(aws_region="ap-south-1")
+    ans_client = orch._get_answer_bedrock_client()
+    clf_client = orch._get_classifier_bedrock_client()
+    assert ans_client is not clf_client
+    embed_query_titan("metformin dose", region_name="ap-south-1", raise_on_error=False)
+    assert len(created) == 3
+    assert created[0]["config"] is ANSWER_BEDROCK_CONFIG
+    assert created[1]["config"] is FAST_BEDROCK_CONFIG
+    assert created[2]["config"] is FAST_BEDROCK_CONFIG
+    assert ANSWER_BEDROCK_CONFIG.retries == {"mode": "standard", "max_attempts": 3}
+    assert ANSWER_BEDROCK_CONFIG.connect_timeout == 5
+    assert ANSWER_BEDROCK_CONFIG.read_timeout == 30
+    assert FAST_BEDROCK_CONFIG.retries == {"mode": "standard", "max_attempts": 2}
+    assert FAST_BEDROCK_CONFIG.connect_timeout == 5
+    assert FAST_BEDROCK_CONFIG.read_timeout == 10
+
+
+def test_d059_bottom_line_unreachable_from_fallback_paths() -> None:
+    orch_dir = Path(__file__).resolve().parents[1]
+    for fname in ("pipeline.py", "models.py", "retriever.py"):
+        content = (orch_dir / fname).read_text(encoding="utf-8")
+        assert "bottom line" not in content.lower(), f"Found 'Bottom Line' in {fname}"
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: ([], "x"))
+    )
+    assert "bottom line" not in orch._fallback_answer().lower()
