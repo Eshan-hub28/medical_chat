@@ -10,14 +10,16 @@ from botocore.config import Config
 
 # Timeout budgets vs AWS limits:
 # - Stream path (CloudFront OriginReadTimeout = 60 s, ChatStreamFunction timeout = 120 s):
-#   classifier/embedding use FAST (connect 5 s + read 10 s, up to 2 attempts; ~25-30 s worst
-#   case before Aurora wake status heartbeats begin), and converse_stream uses STREAM_ANSWER
-#   (connect 5 s + read 20 s, up to 2 attempts; ~45 s worst-case recovery gap < 60 s idle limit).
-# - JSON path (ApiHandlerFunction + HTTP API timeout = 30 s):
+#   classifier and embedding calls run sequentially, each using FAST (connect 5 s + read 10 s,
+#   up to 2 attempts per call; ~30 s worst case per call before Aurora wake status heartbeats
+#   begin), and converse_stream uses STREAM_ANSWER (connect 5 s + read 20 s, up to 2 attempts;
+#   ~45 s worst-case recovery gap < 60 s idle limit).
+# - JSON path (applies only to stream=false on ApiHandlerFunction + HTTP API timeout = 30 s):
 #   JSON_ANSWER uses max_attempts=1 + connect 5 s + read 25 s (~25-30 s single attempt) so slow
 #   Bedrock generation fails inside the handler rather than exhausting the 30 s Lambda budget
 #   with silent retries (warm classifier + embedding + retrieval are <3 s; full worst-case sum
-#   with fast retries exceeds 30 s, so interactive callers use CloudFront /api/chat/stream).
+#   with sequential FAST retries exceeds 30 s, so interactive callers use CloudFront
+#   /api/chat/stream).
 STREAM_ANSWER_BEDROCK_CONFIG = Config(
     retries={"mode": "standard", "max_attempts": 2},
     connect_timeout=5,
@@ -77,7 +79,7 @@ def extract_bedrock_error_metadata(exc: BaseException | None) -> tuple[str, str]
         error_code = "none"
     else:
         code_str = str(raw_code)
-        error_code = code_str if _SAFE_ERROR_CODE_RE.match(code_str) else "other"
+        error_code = code_str if _SAFE_ERROR_CODE_RE.fullmatch(code_str) else "other"
     meta = resp.get("ResponseMetadata")
     retries = meta.get("RetryAttempts") if isinstance(meta, dict) else None
     retry_attempts = str(retries) if retries else "none"

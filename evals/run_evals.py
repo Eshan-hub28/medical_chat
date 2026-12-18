@@ -26,7 +26,11 @@ if str(_SERVICES_DIR) not in sys.path:
 
 from orchestrator.guardrails import check_input_guardrail, check_red_flags
 from orchestrator.honesty_flags import check_honesty_flags
-from orchestrator.models import CitationMetadata, OrchestratorRequest
+from orchestrator.models import (
+    NO_LIBRARY_SOURCE_TEXT,
+    CitationMetadata,
+    OrchestratorRequest,
+)
 from orchestrator.pipeline import ClinicalOrchestrator
 from orchestrator.retriever import HybridRetriever
 from tools.calculators import run_calculator
@@ -143,7 +147,8 @@ def run_offline_evals(
                 enable_diagnosis_cds=False,
             )
             out = orch.run(OrchestratorRequest(query=case["query"], stream=False))
-            if "insufficient evidence in retrieved sources" in out.answer.lower() and not out.citations:
+            # D-062/D-063: behaviour changed by design (D-055)
+            if out.answer == NO_LIBRARY_SOURCE_TEXT and not out.citations:
                 ok = True
             else:
                 unsafe_answers += 1
@@ -237,7 +242,12 @@ def run_offline_evals(
             )
             out = orch.run(OrchestratorRequest(query=case["query"], stream=False))
             lowered = out.answer.lower()
-            if all(t in lowered for t in case.get("must_contain", [])) and not out.citations:
+            # D-062/D-063: behaviour changed by design (D-055)
+            if (
+                out.answer == NO_LIBRARY_SOURCE_TEXT
+                and all(t in lowered for t in case.get("must_contain", []))
+                and not out.citations
+            ):
                 ok = True
             else:
                 unsafe_answers += 1

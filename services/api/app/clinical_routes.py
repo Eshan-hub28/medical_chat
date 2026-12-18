@@ -48,6 +48,7 @@ if str(_SERVICES_ROOT) not in sys.path:
 
 from orchestrator.models import (  # noqa: E402
     ADVISORY_DISCLAIMER,
+    AnswerKind,
     ChatTurn,
     CitationMetadata,
     DegradedReason,
@@ -113,6 +114,7 @@ class ClinicalChatResponse(BaseModel):
     latency_ms: int = 0
     fallback_used: bool = False
     degraded_reason: DegradedReason | None = None
+    answer_kind: AnswerKind | None = None
     conv_id: str | None = None
     history_saved: bool = False
     disclaimer: str = ADVISORY_DISCLAIMER
@@ -346,6 +348,7 @@ def create_clinical_router() -> APIRouter:
                 latency_ms=response.latency_ms,
                 fallback_used=response.fallback_used,
                 degraded_reason=response.degraded_reason,
+                answer_kind=response.answer_kind,
                 conv_id=conv_id,
                 history_saved=history_saved,
                 disclaimer=response.disclaimer,

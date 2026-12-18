@@ -104,6 +104,7 @@ function linkifyCitations(
 const REMOVED_LABELS = new Set([
   "[Removed: numeric statement without a cited source]",
   "[Removed: dose statement without a cited source]",
+  "[Removed: statement without a cited source]",
 ]);
 
 function childrenToText(children: React.ReactNode): string {
@@ -117,7 +118,7 @@ function childrenToText(children: React.ReactNode): string {
 }
 
 const REMOVED_NOTICE_PATTERN =
-  /(\[Removed: (?:numeric|dose) statement without a cited source\])(?!\()/g;
+  /(\[Removed: (?:(?:numeric|dose) )?statement without a cited source\])(?!\()/g;
 
 function clinicalUrlTransform(url: string): string {
   return url.startsWith("#cite-") || url === "#removed-uncited"
@@ -226,6 +227,8 @@ function honestyBadgeLabel(flagType: HonestyFlagType): string {
       return "Guideline Origin Mismatch";
     case "uncited_dose_removed":
       return "Uncited numbers removed";
+    case "uncited_statement_removed":
+      return "Uncited statements removed";
   }
 }
 

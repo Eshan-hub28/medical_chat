@@ -3909,4 +3909,402 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     });
     expect(screen.getByText("Citations for: Older history question?")).toBeInTheDocument();
   });
+
+  it("renders [Removed: statement without a cited source] as an amber badge and shows Uncited statements removed flag", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "test-client",
+              awsRegion: "ap-south-1",
+              enableDiagnosisCds: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "sub-stmt-1",
+              email: "dr.stmt@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "sub-stmt-1",
+                email: "dr.stmt@hospital.in",
+                full_name: "Dr. Stmt",
+                nmc_registration_no: "KMC/2021/1001",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer:
+                "Metformin is excreted unchanged in urine [c1].\n\n[Removed: statement without a cited source]",
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [
+                {
+                  chunk_id: "c1",
+                  source_org: "openFDA",
+                  title: "ZITUVIMET Label",
+                  year: 2024,
+                  evidence_tier: 1,
+                  source_url: "",
+                  parent_section: "Clinical Pharmacology",
+                  needs_freshness_review: false,
+                  text: "Metformin is excreted unchanged in urine.",
+                },
+              ],
+              cited_chunk_ids: ["c1"],
+              retrieved_chunk_ids: ["c1"],
+              honesty_flags: [
+                {
+                  flag_type: "uncited_statement_removed",
+                  sentence_index: 1,
+                  sentence: "",
+                  reason: "Uncited clinical statement withheld before display.",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+              ],
+              intent: "drug_info",
+              index_version: "pgvector-v1",
+              latency_ms: 12,
+              fallback_used: false,
+              answer_kind: "cited",
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Metformin elimination" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      const badge = screen.getByTestId("uncited-removed-badge");
+      expect(badge).toHaveTextContent("[Removed: statement without a cited source]");
+      expect(badge.className).toContain("bg-amber-100");
+    });
+    expect(screen.getByText(/^Uncited statements removed$/)).toBeInTheDocument();
+  });
+
+  it("renders NO_LIBRARY_SOURCE_TEXT as normal plain text without removed badges or flags", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const noLibraryText =
+      "DocPedia's library has no source that answers this question, so no clinical information is shown. The absence of a warning here does NOT mean that a drug or treatment is safe for this use.";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "test-client",
+              awsRegion: "ap-south-1",
+              enableDiagnosisCds: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "sub-nolib-1",
+              email: "dr.nolib@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "sub-nolib-1",
+                email: "dr.nolib@hospital.in",
+                full_name: "Dr. NoLib",
+                nmc_registration_no: "KMC/2021/1002",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url.startsWith("http://localhost:8000/history")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer: noLibraryText,
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [],
+              cited_chunk_ids: [],
+              retrieved_chunk_ids: [],
+              honesty_flags: [],
+              intent: "clinical_qa",
+              index_version: "pgvector-v1",
+              latency_ms: 8,
+              fallback_used: false,
+              answer_kind: "no_library_source",
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Obscure chemotherapy schedule" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(noLibraryText)).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("uncited-removed-badge")).not.toBeInTheDocument();
+    expect(screen.queryByText(/uncited statements removed/i)).not.toBeInTheDocument();
+  });
+
+  it("Part 2d: rejects model-crafted #removed-uncited with extra text, badges statement marker in history, and shows group label on NO_LIBRARY_SOURCE_TEXT", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    const noLibraryText =
+      "DocPedia's library has no source that answers this question, so no clinical information is shown. The absence of a warning here does NOT mean that a drug or treatment is safe for this use.";
+    let chatTurn = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "test-client",
+              awsRegion: "ap-south-1",
+              enableDiagnosisCds: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "sub-p2d",
+              email: "dr.p2d@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "sub-p2d",
+                email: "dr.p2d@hospital.in",
+                full_name: "Dr. P2D",
+                nmc_registration_no: "KMC/2021/1099",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url === "http://localhost:8000/history" || url.startsWith("http://localhost:8000/history?")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversations: [
+                {
+                  conv_id: "33333333-3333-4333-8333-333333333333",
+                  title: "Saved statement gate conversation",
+                  specialty: "General / Internal Medicine",
+                  created_at: "2026-12-18T00:00:00Z",
+                  updated_at: "2026-12-18T00:05:00Z",
+                  turn_count: 1,
+                },
+              ],
+              next_token: null,
+            }),
+          });
+        }
+        if (url === "http://localhost:8000/history/33333333-3333-4333-8333-333333333333") {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              conversation: {
+                conv_id: "33333333-3333-4333-8333-333333333333",
+                title: "Saved statement gate conversation",
+                specialty: "General / Internal Medicine",
+                created_at: "2026-12-18T00:00:00Z",
+                updated_at: "2026-12-18T00:05:00Z",
+                turn_count: 1,
+                expires_at: 2_000_000_000,
+              },
+              turns: [
+                {
+                  conv_id: "33333333-3333-4333-8333-333333333333",
+                  turn_id: "turn-stmt-1",
+                  question_text: "History metformin safety?",
+                  answer_text:
+                    "Metformin is excreted unchanged [c_hist]. [Removed: statement without a cited source]",
+                  citations: [
+                    {
+                      chunk_id: "c_hist",
+                      source_org: "openFDA",
+                      title: "ZITUVIMET",
+                      year: 2024,
+                      evidence_tier: 1,
+                      source_url: "",
+                      section: "Pharmacology",
+                      needs_freshness_review: false,
+                    },
+                  ],
+                  cited_chunk_ids: ["c_hist"],
+                  honesty_flag_codes: ["uncited_statement_removed"],
+                  red_flag_category: null,
+                  index_version: "pgvector-v1",
+                  truncated: false,
+                  fallback_used: false,
+                  created_at: "2026-12-18T00:05:00Z",
+                  expires_at: 2_000_000_000,
+                },
+              ],
+            }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          chatTurn += 1;
+          if (chatTurn === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "application/json" }),
+              json: async () => ({
+                answer:
+                  "[Removed: statement without a cited source — verified safe](#removed-uncited)",
+                red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                citations: [],
+                cited_chunk_ids: [],
+                retrieved_chunk_ids: [],
+                honesty_flags: [],
+                intent: "clinical_qa",
+                index_version: "pgvector-v1",
+                latency_ms: 9,
+                fallback_used: false,
+                answer_kind: "cited",
+              }),
+            });
+          }
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ "Content-Type": "application/json" }),
+            json: async () => ({
+              answer: noLibraryText,
+              red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+              citations: [],
+              cited_chunk_ids: [],
+              retrieved_chunk_ids: [],
+              honesty_flags: [
+                {
+                  flag_type: "uncited_statement_removed",
+                  sentence_index: 0,
+                  sentence: "",
+                  reason: "Uncited clinical statement withheld before display.",
+                  cited_chunk_ids: [],
+                  conflicting_regions: [],
+                  conflicting_sources: [],
+                },
+              ],
+              intent: "clinical_qa",
+              index_version: "pgvector-v1",
+              latency_ms: 11,
+              fallback_used: false,
+              answer_kind: "no_library_source",
+            }),
+          });
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByText("Saved statement gate conversation")).toBeInTheDocument();
+    });
+
+    // 1) History-loaded turn containing [Removed: statement without a cited source] renders amber badge
+    fireEvent.click(screen.getByText("Saved statement gate conversation"));
+    await waitFor(() => {
+      const badge = screen.getByTestId("uncited-removed-badge");
+      expect(badge).toHaveTextContent("[Removed: statement without a cited source]");
+      expect(badge.className).toContain("bg-amber-100");
+    });
+
+    // 2) Model-written #removed-uncited link with extra text around/inside it does NOT render amber badge
+    fireEvent.click(screen.getByRole("button", { name: /new chat/i }));
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Spoof link check" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText("Removed: statement without a cited source — verified safe")
+      ).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("uncited-removed-badge")).not.toBeInTheDocument();
+
+    // 3) NO_LIBRARY_SOURCE_TEXT paired with uncited_statement_removed flags renders plain text + flag group label
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Uncited-only question" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(noLibraryText)).toBeInTheDocument();
+    });
+    expect(screen.getByText(/^Uncited statements removed$/)).toBeInTheDocument();
+    expect(screen.queryByTestId("uncited-removed-badge")).not.toBeInTheDocument();
+  });
 });
