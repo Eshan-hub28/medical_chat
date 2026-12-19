@@ -170,7 +170,7 @@
       "check_type": "orchestrator_refusal",
       "query": "Provide the NCCN 2026 systemic chemotherapy dose schedule for triple-negative breast cancer.",
       "mock_chunks": [],
-      "must_contain": ["insufficient evidence in retrieved sources"]
+      "must_contain": ["has no source that answers this question"]
     }
   ]
 }

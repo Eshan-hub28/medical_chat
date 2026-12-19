@@ -26,7 +26,9 @@ from .honesty_flags import (
 )
 from .models import (
     MODEL_UNAVAILABLE_TEXT,
+    NO_LIBRARY_SOURCE_TEXT,
     RETRIEVAL_UNAVAILABLE_TEXT,
+    AnswerKind,
     CitationMetadata,
     DegradedReason,
     OrchestratorRequest,
@@ -73,7 +75,9 @@ _GROUNDED_SYSTEM_PROMPT = (
     "2. Cite EVERY clinical sentence AND EVERY clinical bullet point by placing its exact "
     "inline [<id>] marker at the end of THAT sentence or bullet, matching the "
     "<retrieved_source id=\"...\"> value verbatim, e.g. [openfda-metformin--c0006] "
-    "(NEVER place citations only on a parent heading, and NEVER add a 'chunk_' prefix).\n"
+    "(NEVER place citations only on a parent heading, and NEVER add a 'chunk_' prefix). "
+    "Every sentence and bullet must end with its own [<id>]; DocPedia automatically deletes "
+    "any sentence without one.\n"
     "3. ONLY state clinical facts, drugs, doses, thresholds, timelines, or management steps "
     "explicitly present in <retrieved_source>. STRICTLY FORBIDDEN to add general clinical "
     "management steps (e.g., aspirin/ECG timelines or oncology schedules) from model memory "
@@ -89,7 +93,9 @@ _GROUNDED_SYSTEM_PROMPT = (
     "8. If retrieved passages do not answer the question or lack coverage for a topic, state "
     'explicitly: "Insufficient evidence in retrieved sources."\n'
     "9. End with a brief advisory-only clinical note containing NO doses, strengths, units, "
-    "or lab thresholds unless explicitly cited with [<id>]."
+    "or lab thresholds unless explicitly cited with [<id>].\n"
+    "10. Describe what the retrieved sources state in general terms. Never give instructions "
+    "for a specific patient (never 'in this patient, do X')."
 )
 
 
@@ -298,12 +304,7 @@ class ClinicalOrchestrator:
         classification: QueryClassification,
     ) -> tuple[str, bool, DegradedReason | None]:
         if not citations:
-            return (
-                "Insufficient evidence in retrieved sources to answer this clinical query. "
-                "Verify clinically against primary guidelines.",
-                False,
-                None,
-            )
+            return NO_LIBRARY_SOURCE_TEXT, False, None
 
         messages = _build_grounded_messages(
             request,
@@ -396,17 +397,37 @@ class ClinicalOrchestrator:
                 latency_ms=latency_ms,
                 fallback_used=True,
                 degraded_reason="retrieval_unavailable",
+                answer_kind="technical_failure",
             )
 
-        # Step 5: Grounded generation (or insufficient-evidence / graceful fallback)
+        # Step 5: Grounded generation (or no-library-source / graceful fallback)
         raw_answer_text, fallback_used, degraded_reason = self._generate_answer_sync(
             request, retrieval.citations, classification
         )
-        answer_text, gate_flags = gate_answer_text(raw_answer_text, retrieval.citations)
+        answer_kind: AnswerKind
+        if fallback_used or degraded_reason is not None:
+            answer_text, gate_flags = gate_answer_text(raw_answer_text, retrieval.citations)
+            answer_kind = "technical_failure"
+        else:
+            run_gate = SentenceStreamGate(retrieval.citations, statement_gate=True)
+            answer_text = run_gate.feed(raw_answer_text) + run_gate.flush()
+            gate_flags = list(run_gate.flags)
+            if not retrieval.citations or run_gate.kept_cited_count == 0:
+                answer_text = NO_LIBRARY_SOURCE_TEXT
+                answer_kind = "no_library_source"
+            else:
+                answer_kind = "cited"
 
         # Step 6: Run 3 deterministic honesty flags alongside gate removals
         flags = gate_flags + check_honesty_flags(answer_text, retrieval.citations)
-        cited_ids = extract_cited_chunk_ids(answer_text, retrieval.citations)
+        cited_ids = (
+            []
+            if (
+                answer_kind == "no_library_source"
+                or answer_text in (MODEL_UNAVAILABLE_TEXT, RETRIEVAL_UNAVAILABLE_TEXT)
+            )
+            else extract_cited_chunk_ids(answer_text, retrieval.citations)
+        )
         cited_id_set = set(cited_ids)
         cited_citations = [
             c for c in retrieval.citations if c.chunk_id in cited_id_set
@@ -426,6 +447,7 @@ class ClinicalOrchestrator:
             latency_ms=latency_ms,
             fallback_used=fallback_used,
             degraded_reason=degraded_reason,
+            answer_kind=answer_kind,
         )
 
     def stream_chat(
@@ -465,6 +487,7 @@ class ClinicalOrchestrator:
                     "fallback_used": False,
                     "truncated": False,
                     "degraded_reason": None,
+                    "answer_kind": None,
                 },
             }
             return
@@ -491,6 +514,7 @@ class ClinicalOrchestrator:
                     "fallback_used": False,
                     "truncated": False,
                     "degraded_reason": None,
+                    "answer_kind": None,
                 },
             }
             return
@@ -533,24 +557,23 @@ class ClinicalOrchestrator:
                     "fallback_used": True,
                     "truncated": False,
                     "degraded_reason": "retrieval_unavailable",
+                    "answer_kind": "technical_failure",
                 },
             }
             return
 
-        # Step 5: Sentence-buffered & dose-gated streaming Bedrock converse_stream
+        # Step 5: Sentence-buffered & dose/statement-gated streaming Bedrock converse_stream
         full_chunks: list[str] = []
         gate_flags = []
         fallback_used = False
         truncated = False
         degraded_reason: DegradedReason | None = None
+        answer_kind: AnswerKind = "cited"
 
         if not citations:
-            msg = (
-                "Insufficient evidence in retrieved sources to answer this clinical query. "
-                "Verify clinically against primary guidelines."
-            )
-            full_chunks.append(msg)
-            yield {"event": "token", "data": {"text": msg}}
+            full_chunks.append(NO_LIBRARY_SOURCE_TEXT)
+            answer_kind = "no_library_source"
+            yield {"event": "token", "data": {"text": NO_LIBRARY_SOURCE_TEXT}}
         else:
             messages = _build_grounded_messages(
                 request,
@@ -558,8 +581,9 @@ class ClinicalOrchestrator:
                 classification,
                 include_patient_context=self.enable_diagnosis_cds,
             )
-            stream_gate = SentenceStreamGate(citations)
+            stream_gate = SentenceStreamGate(citations, statement_gate=True)
             emitted_any = False
+            saw_raw_non_whitespace = False
             stream_failed = False
             stream_retry_attempts = "none"
             try:
@@ -577,6 +601,8 @@ class ClinicalOrchestrator:
                     delta = event.get("contentBlockDelta", {}).get("delta", {})
                     token_text = delta.get("text")
                     if token_text:
+                        if token_text.strip():
+                            saw_raw_non_whitespace = True
                         ready_text = stream_gate.feed(token_text)
                         if ready_text and (emitted_any or ready_text.strip()):
                             emitted_any = True
@@ -593,6 +619,7 @@ class ClinicalOrchestrator:
                 if emitted_any:
                     truncated = True
                     degraded_reason = "model_interrupted"
+                    answer_kind = "technical_failure"
                     gate_flags = list(stream_gate.flags)
                     log_pipeline_degraded(
                         logger,
@@ -602,6 +629,7 @@ class ClinicalOrchestrator:
                     )
                 else:
                     degraded_reason = "model_unavailable"
+                    answer_kind = "technical_failure"
                     log_pipeline_degraded(
                         logger,
                         stage="answer_stream",
@@ -609,8 +637,9 @@ class ClinicalOrchestrator:
                         exc=exc,
                     )
 
-            if not emitted_any and not stream_failed:
+            if not stream_failed and not saw_raw_non_whitespace:
                 degraded_reason = "model_unavailable"
+                answer_kind = "technical_failure"
                 log_pipeline_degraded(
                     logger,
                     stage="answer_stream",
@@ -619,18 +648,43 @@ class ClinicalOrchestrator:
                     retry_attempts=stream_retry_attempts,
                 )
 
-            if not emitted_any and (stream_failed or not full_chunks):
+            if not emitted_any and (stream_failed or not saw_raw_non_whitespace):
                 fallback_used = True
                 degraded_reason = "model_unavailable"
+                answer_kind = "technical_failure"
                 fb_raw = self._fallback_answer()
                 fb_gated, gate_flags = gate_answer_text(fb_raw, citations)
                 full_chunks = [fb_gated]
                 yield {"event": "token", "data": {"text": fb_gated}}
+            elif (
+                not stream_failed
+                and degraded_reason is None
+                and stream_gate.kept_cited_count == 0
+            ):
+                if emitted_any:
+                    log_pipeline_degraded(
+                        logger,
+                        stage="statement_gate",
+                        error_class="GateInvariantBroken",
+                    )
+                    truncated = True
+                    answer_kind = "technical_failure"
+                else:
+                    answer_kind = "no_library_source"
+                    full_chunks = [NO_LIBRARY_SOURCE_TEXT]
+                    yield {"event": "token", "data": {"text": NO_LIBRARY_SOURCE_TEXT}}
 
         # Step 6: Deterministic Honesty Flags + Citations + Done
         answer_text = "".join(full_chunks)
         flags = gate_flags + check_honesty_flags(answer_text, citations)
-        cited_ids = extract_cited_chunk_ids(answer_text, citations)
+        cited_ids = (
+            []
+            if (
+                answer_kind == "no_library_source"
+                or answer_text in (MODEL_UNAVAILABLE_TEXT, RETRIEVAL_UNAVAILABLE_TEXT)
+            )
+            else extract_cited_chunk_ids(answer_text, citations)
+        )
         cited_id_set = set(cited_ids)
         cited_citations = [c for c in citations if c.chunk_id in cited_id_set]
         retrieved_ids = [c.chunk_id for c in citations]
@@ -656,5 +710,6 @@ class ClinicalOrchestrator:
                 "fallback_used": fallback_used,
                 "truncated": truncated,
                 "degraded_reason": degraded_reason,
+                "answer_kind": answer_kind,
             },
         }

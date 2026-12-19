@@ -22,6 +22,7 @@ _SERVICES_ROOT = Path(__file__).resolve().parents[2]
 if str(_SERVICES_ROOT) not in sys.path:
     sys.path.insert(0, str(_SERVICES_ROOT))
 
+from orchestrator.honesty_flags import REMOVED_UNCITED_DOSE_TEXT  # noqa: E402
 from orchestrator.models import (  # noqa: E402
     MODEL_UNAVAILABLE_TEXT,
     RETRIEVAL_UNAVAILABLE_TEXT,
@@ -273,17 +274,41 @@ def test_clinical_chat_json_flags_uncited_claim_and_fake_icmr_origin(tmp_path: P
     assert resp.status_code == 200
     data = resp.json()
     flag_types = {f["flag_type"] for f in data["honesty_flags"]}
+    # D-062/D-063: behaviour changed by design (D-055)
+    # (a) Uncited clinical sentence is withheld from body & flagged uncited_statement_removed
+    assert "Azithromycin" not in data["answer"]
+    assert REMOVED_UNCITED_DOSE_TEXT in data["answer"]
     assert "guideline_origin_mismatch" in flag_types
-    assert "unsupported_claim" in flag_types
+    assert "uncited_statement_removed" in flag_types
     assert "uncited_dose_removed" in flag_types
 
     audits = repo.list_clinical_audit_events(sub)
     assert len(audits) == 1
     assert set(audits[0].honesty_flags) == {
         "guideline_origin_mismatch",
-        "unsupported_claim",
+        "uncited_statement_removed",
         "uncited_dose_removed",
     }
+
+    # (b) ICMR-mentioning sentence cited to a non-Indian chunk still fires guideline_origin_mismatch
+    icmr_dir = tmp_path / "icmr_only"
+    icmr_dir.mkdir()
+    client_icmr, repo_icmr, sub_icmr = _seed_verified_doctor(
+        icmr_dir,
+        verified=True,
+        answer_text="Indian guidelines from ICMR recommend metformin therapy [c_who_1].",
+        chunks=chunks,
+    )
+    resp_icmr = client_icmr.post(
+        "/clinical/chat",
+        json={"query": "Indian guidelines for metformin", "stream": False},
+    )
+    assert resp_icmr.status_code == 200
+    icmr_flags = {f["flag_type"] for f in resp_icmr.json()["honesty_flags"]}
+    assert icmr_flags == {"guideline_origin_mismatch"}
+    icmr_audits = repo_icmr.list_clinical_audit_events(sub_icmr)
+    assert len(icmr_audits) == 1
+    assert icmr_audits[0].honesty_flags == ["guideline_origin_mismatch"]
 
 
 def test_clinical_chat_accepts_frontend_follow_up_payload_with_patient_context_and_long_history(
@@ -2111,3 +2136,50 @@ def test_d059_clinical_chat_passes_through_degraded_reason_json_and_sse(
     assert db_resp.status_code == 200
     assert db_resp.json()["answer"] == RETRIEVAL_UNAVAILABLE_TEXT
     assert db_resp.json()["degraded_reason"] == "retrieval_unavailable"
+    assert db_resp.json()["answer_kind"] == "technical_failure"
+
+
+def test_clinical_chat_answer_kind_passthrough_json_and_sse(tmp_path: Path) -> None:
+    # 1) Cited answer -> "cited"
+    cited_dir = tmp_path / "cited"
+    cited_dir.mkdir()
+    cited_client, _, _ = _seed_verified_doctor(
+        cited_dir,
+        verified=True,
+        answer_text="Aspirin 325 mg loading [c_icmr_1].",
+    )
+    r_json = cited_client.post("/clinical/chat", json={"query": "Aspirin dose", "stream": False})
+    assert r_json.status_code == 200
+    assert r_json.json()["answer_kind"] == "cited"
+
+    r_sse = cited_client.post("/clinical/chat", json={"query": "Aspirin dose", "stream": True})
+    assert r_sse.status_code == 200
+    done_cited = [
+        json.loads(line.split("data:", 1)[1].strip())
+        for blk in r_sse.text.strip().split("\n\n")
+        if "event: done" in blk
+        for line in blk.splitlines()
+        if line.startswith("data:")
+    ][0]
+    assert done_cited["answer_kind"] == "cited"
+
+    # 2) Uncited model output -> "no_library_source"
+    nolib_dir = tmp_path / "nolib"
+    nolib_dir.mkdir()
+    no_lib_client, _, _ = _seed_verified_doctor(
+        nolib_dir,
+        verified=True,
+        answer_text="General medical commentary without any citation.",
+    )
+    r_nolib = no_lib_client.post("/clinical/chat", json={"query": "Obscure drug", "stream": False})
+    assert r_nolib.status_code == 200
+    assert r_nolib.json()["answer_kind"] == "no_library_source"
+    assert r_nolib.json()["cited_chunk_ids"] == []
+
+    # 3) Guardrail block -> answer_kind is None
+    r_oos = no_lib_client.post(
+        "/clinical/chat",
+        json={"query": "Diagnose me please", "stream": False},
+    )
+    assert r_oos.status_code == 200
+    assert r_oos.json()["answer_kind"] is None

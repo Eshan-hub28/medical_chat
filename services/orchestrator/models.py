@@ -30,6 +30,13 @@ RETRIEVAL_UNAVAILABLE_TEXT = (
     "DocPedia could not search its library right now because of a technical problem. "
     "This does not mean that no evidence exists. Please try again in a minute."
 )
+NO_LIBRARY_SOURCE_TEXT = (
+    "DocPedia's library has no source that answers this question, so no clinical "
+    "information is shown. The absence of a warning here does NOT mean that a drug "
+    "or treatment is safe for this use."
+)
+
+AnswerKind = Literal["cited", "no_library_source", "technical_failure"]
 
 DegradedReason = Literal[
     "model_unavailable",
@@ -64,6 +71,7 @@ class HonestyFlag(BaseModel):
         "evidence_conflict",
         "guideline_origin_mismatch",
         "uncited_dose_removed",
+        "uncited_statement_removed",
     ]
     sentence_index: int | None = None
     sentence: str
@@ -170,6 +178,7 @@ class OrchestratorResponse(BaseModel):
     latency_ms: int = 0
     fallback_used: bool = False
     degraded_reason: DegradedReason | None = None
+    answer_kind: AnswerKind | None = None
     conv_id: str | None = None
     history_saved: bool = False
     disclaimer: str = ADVISORY_DISCLAIMER

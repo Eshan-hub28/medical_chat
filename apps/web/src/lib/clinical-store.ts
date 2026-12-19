@@ -109,6 +109,7 @@ function toHistoryFlags(codes: string[]): HonestyFlag[] {
     "evidence_conflict",
     "guideline_origin_mismatch",
     "uncited_dose_removed",
+    "uncited_statement_removed",
   ]);
   const distinct = Array.from(
     new Set(
