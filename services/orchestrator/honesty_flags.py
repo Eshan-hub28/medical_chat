@@ -42,6 +42,7 @@ _REMOVED_MARKER_TEXTS: frozenset[str] = frozenset(
 )
 _BOLD_ONLY_LINE_RE = re.compile(r"^\*\*(.+?)\*\*:?$")
 _TABLE_SEPARATOR_RE = re.compile(r"^\|[\s:|-]+\|?$")
+_THEMATIC_BREAK_RE = re.compile(r"^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
 _STRICT_NEUTRAL_LINE_RE = re.compile(r"^[A-Za-z]+(?:[ -][A-Za-z]+)*$")
 _ABBREV_END_RE = re.compile(
     r"(?<![A-Za-z])(?:e\.g\.|i\.e\.|vs\.|approx\.|etc\.|cf\.)",
@@ -810,8 +811,7 @@ def classify_statement_piece(
         return (
             "HOLD_STRUCTURAL" if _is_holdable_structural_text(inner_text) else "WITHHOLD_STATEMENT"
         )
-    if not any(ch.isalpha() or ch.isdigit() for ch in stripped):
-        # D-065: letterless/digitless lines (e.g. "---", "***", "___", "* * *") are structural
+    if _THEMATIC_BREAK_RE.match(stripped):
         return "HOLD_STRUCTURAL"
     if stripped.startswith("|"):
         return "TABLE_CANDIDATE"

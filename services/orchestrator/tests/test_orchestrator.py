@@ -2625,3 +2625,49 @@ def test_d065_heading_only_run_omits_marker_and_keeps_flag() -> None:
     assert REMOVED_UNCITED_STATEMENT_TEXT not in sync_out
     assert [f.flag_type for f in sync_flags] == ["uncited_statement_removed"]
     assert [f.flag_type for f in stream_flags] == ["uncited_statement_removed"]
+
+
+@pytest.mark.parametrize(
+    ("uncited_line", "forbidden_tokens"),
+    [
+        ("❌", ("❌",)),
+        ("✅", ("✅",)),
+        ("- 🚫 🤰", ("🚫", "🤰")),
+        ("> ⚠️", ("⚠️",)),
+    ],
+)
+def test_part2h_letterless_non_thematic_lines_are_withheld_with_marker(
+    uncited_line: str,
+    forbidden_tokens: tuple[str, ...],
+) -> None:
+    chunks = [
+        _chunk("c1", source_org="openFDA", region="USA"),
+        _chunk("c2", source_org="openFDA", region="USA"),
+    ]
+    raw = f"Anchor [c1].\n{uncited_line}\nNext [c2]."
+    sync_out, sync_flags = gate_answer_text(raw, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(raw, chunks)
+
+    assert sync_out == stream_out
+    assert kept == 2
+    assert REMOVED_UNCITED_STATEMENT_TEXT in sync_out
+    for tok in forbidden_tokens:
+        assert tok not in sync_out
+    assert [f.flag_type for f in sync_flags] == ["uncited_statement_removed"]
+    assert [f.flag_type for f in stream_flags] == ["uncited_statement_removed"]
+
+
+def test_part2h_letterless_emoji_table_row_is_withheld_with_marker() -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    raw = "| Group | Pregnancy |\n|---|---|\n| ✅ | ❌ |\n| Adult | 500 mg [c1] |"
+    sync_out, sync_flags = gate_answer_text(raw, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(raw, chunks)
+
+    assert sync_out == stream_out
+    assert kept == 1
+    assert REMOVED_UNCITED_STATEMENT_TEXT in sync_out
+    assert "✅" not in sync_out
+    assert "❌" not in sync_out
+    assert "| Adult | 500 mg [c1] |" in sync_out
+    assert [f.flag_type for f in sync_flags] == ["uncited_statement_removed"]
+    assert [f.flag_type for f in stream_flags] == ["uncited_statement_removed"]
