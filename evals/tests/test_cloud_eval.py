@@ -417,6 +417,8 @@ def test_token_refresh_decision_and_401_retry_and_cleanup() -> None:
 def test_dry_run_validation_passes_on_real_cloud_set_and_catches_errors(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    if not cloud_eval.DEFAULT_GOLD_DIR.exists():
+        pytest.skip("data/parsed/gold not present (git-ignored corpus; runs locally only)")
     rc = cloud_eval.main(["--dry-run"])
     out = capsys.readouterr().out
     assert rc == 0
