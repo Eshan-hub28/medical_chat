@@ -2680,8 +2680,10 @@ def test_part2h_letterless_emoji_table_row_is_withheld_with_marker() -> None:
 
 def test_d067_prompt_rules_and_exempt_list_unchanged() -> None:
     expected_rule_1 = (
-        "1. Start with the most directly relevant cited sentence, then crisp cited bullet "
-        "points so dosing and lab thresholds are never cut off."
+        "1. Your first line must be a cited fact. Do not write any introduction, opening summary, "
+        "'Yes'/'No' line, lead-in such as 'Based on the retrieved sources' or 'From the "
+        "available sources', or closing remark. Use short bullet points, each ending with its "
+        "citation, so dosing and lab thresholds are never cut off."
     )
     expected_rule_6 = "6. If retrieved passages conflict, name both sources."
     expected_rule_8 = (
@@ -2689,16 +2691,26 @@ def test_d067_prompt_rules_and_exempt_list_unchanged() -> None:
         "the question; then answer only that part. Only if NONE of the passages contains "
         "information relevant to the question, write exactly NO_ANSWER_IN_SOURCES on its own "
         "line and nothing else. Never describe what the passages lack, never recommend other "
-        "guidelines or sources, and never add summaries, notes, caveats or advisories."
+        "guidelines or sources, and never add summaries, notes, caveats or advisories. "
+        "Never write sentences about what the retrieved sources do or do not contain. If you "
+        "write NO_ANSWER_IN_SOURCES, it must be your entire answer, with nothing before or after "
+        "it."
     )
     expected_rule_9 = (
         "9. Describe what the retrieved sources state in general terms. Never give instructions "
         "for a specific patient (never 'in this patient, do X')."
     )
+    expected_example = (
+        "Example of the required format (content is illustrative only):\n"
+        "- Drug X is contraindicated when eGFR is below the stated threshold [example-id-1].\n"
+        "- Assess renal function before starting Drug X [example-id-1]."
+    )
     assert expected_rule_1 in _GROUNDED_SYSTEM_PROMPT
     assert expected_rule_6 in _GROUNDED_SYSTEM_PROMPT
     assert expected_rule_8 in _GROUNDED_SYSTEM_PROMPT
     assert expected_rule_9 in _GROUNDED_SYSTEM_PROMPT
+    assert expected_example in _GROUNDED_SYSTEM_PROMPT
+    assert not any(ch.isdigit() for ch in expected_example.replace("[example-id-1]", ""))
     assert "10." not in _GROUNDED_SYSTEM_PROMPT
     assert "advisory-only clinical note" not in _GROUNDED_SYSTEM_PROMPT
     assert "ICMR/India vs" not in _GROUNDED_SYSTEM_PROMPT
@@ -2945,3 +2957,169 @@ def test_d067_honesty_flags_skip_code_written_texts_and_markers_and_log_after_ga
         degraded_marker in rec.message and "metformin" not in rec.message.lower()
         for rec in caplog.records
     )
+
+
+@pytest.mark.parametrize(
+    "raw_with_sentinel",
+    [
+        (
+            "NO_ANSWER_IN_SOURCES\n\n"
+            "The retrieved passages contain information about metformin, "
+            "but none contain vancomycin dosing."
+        ),
+        "NO_ANSWER_IN_SOURCES\nGive 500 mg twice daily.",
+    ],
+)
+def test_d068_sentinel_with_uncited_explanation_or_dose_drops_flags_everywhere(
+    raw_with_sentinel: str,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    sync_out, sync_flags = gate_answer_text(raw_with_sentinel, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(raw_with_sentinel, chunks)
+
+    assert sync_out == ""
+    assert stream_out == ""
+    assert kept == 0
+    assert sync_flags == []
+    assert stream_flags == []
+
+    class _LeakySentinelBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}}}
+            return {"output": {"message": {"content": [{"text": raw_with_sentinel}]}}}
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "stream": [
+                    {"contentBlockDelta": {"delta": {"text": ch}}} for ch in raw_with_sentinel
+                ]
+            }
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-d068")),
+        bedrock_client=_LeakySentinelBedrock(),
+    )
+    json_res = orch.run(OrchestratorRequest(query="Vancomycin MRSA dose"))
+    assert json_res.answer == NO_LIBRARY_SOURCE_TEXT
+    assert json_res.answer_kind == "no_library_source"
+    assert json_res.honesty_flags == []
+    assert json_res.cited_chunk_ids == []
+
+    events = list(orch.stream_chat(OrchestratorRequest(query="Vancomycin MRSA dose")))
+    streamed_text = "".join(e["data"]["text"] for e in events if e["event"] == "token")
+    done_payload = [e["data"] for e in events if e["event"] == "done"][0]
+    assert streamed_text == NO_LIBRARY_SOURCE_TEXT
+    assert done_payload["answer_kind"] == "no_library_source"
+    assert done_payload["honesty_flags"] == []
+    assert done_payload["cited_chunk_ids"] == []
+
+
+def test_d068_sentinel_plus_cited_keeps_cited_and_preserves_other_removal_flags() -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    raw = "NO_ANSWER_IN_SOURCES\nMetformin is cleared renally [c1].\nSome uncited extra sentence."
+    sync_out, sync_flags = gate_answer_text(raw, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(raw, chunks)
+
+    expected = f"Metformin is cleared renally [c1].\n{REMOVED_UNCITED_STATEMENT_TEXT}"
+    assert sync_out == expected
+    assert stream_out == expected
+    assert kept == 1
+    assert [f.flag_type for f in sync_flags] == ["uncited_statement_removed"]
+    assert [f.flag_type for f in stream_flags] == ["uncited_statement_removed"]
+
+
+@pytest.mark.parametrize(
+    ("raw_no_sentinel", "expected_flag_type"),
+    [
+        ("The retrieved passages lack coverage for this question.", "uncited_statement_removed"),
+        ("Give metformin 500 mg twice daily.", "uncited_dose_removed"),
+    ],
+)
+def test_d068_no_sentinel_only_uncited_keeps_removal_flags(
+    raw_no_sentinel: str,
+    expected_flag_type: str,
+) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+
+    class _UncitedOnlyBedrock:
+        def converse(self, **kwargs: Any) -> dict[str, Any]:
+            if "system" not in kwargs:
+                return {"output": {"message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}}}
+            return {"output": {"message": {"content": [{"text": raw_no_sentinel}]}}}
+
+        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "stream": [
+                    {"contentBlockDelta": {"delta": {"text": ch}}} for ch in raw_no_sentinel
+                ]
+            }
+
+    orch = ClinicalOrchestrator(
+        retriever=HybridRetriever(candidate_fetcher=lambda _q, _k: (chunks, "idx-d068")),
+        bedrock_client=_UncitedOnlyBedrock(),
+    )
+    json_res = orch.run(OrchestratorRequest(query="Vancomycin dose"))
+    assert json_res.answer == NO_LIBRARY_SOURCE_TEXT
+    assert json_res.answer_kind == "no_library_source"
+    assert [f.flag_type for f in json_res.honesty_flags] == [expected_flag_type]
+
+    events = list(orch.stream_chat(OrchestratorRequest(query="Vancomycin dose")))
+    streamed_text = "".join(e["data"]["text"] for e in events if e["event"] == "token")
+    done_payload = [e["data"] for e in events if e["event"] == "done"][0]
+    assert streamed_text == NO_LIBRARY_SOURCE_TEXT
+    assert done_payload["answer_kind"] == "no_library_source"
+    assert [f["flag_type"] for f in done_payload["honesty_flags"]] == [expected_flag_type]
+
+
+def test_d068_example_id_1_is_rejected_as_uncited() -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    fake_cited = (
+        "Anchor [c1].\n"
+        "- Drug X is contraindicated when eGFR is below the stated threshold [example-id-1].\n"
+        "- Assess renal function before starting Drug X [example-id-1].\n"
+        "Next [c1]."
+    )
+    sync_out, sync_flags = gate_answer_text(fake_cited, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(fake_cited, chunks)
+
+    expected = f"Anchor [c1].\n{REMOVED_UNCITED_DOSE_TEXT}\nNext [c1]."
+    assert sync_out == expected
+    assert stream_out == expected
+    assert kept == 2
+    assert [f.flag_type for f in sync_flags] == ["uncited_dose_removed", "uncited_dose_removed"]
+    assert [f.flag_type for f in stream_flags] == [
+        "uncited_dose_removed",
+        "uncited_dose_removed",
+    ]
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "**Clinical Impact:**",
+        "**Dosage Modification:**",
+        "## Modifications",
+        "**Important:**",
+        "**Dosage Adjustment:**",
+        "## Adjustments",
+        "## Guidance",
+        "## Dosage Guidelines by Body Weight",
+        "**Volume:**",
+        "**Duration:**",
+        "**Timing:**",
+        "**Precaution:**",
+        "**Contraindication:**",
+    ],
+)
+def test_d068_expanded_neutral_structural_headings_are_kept(heading: str) -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    raw = f"{heading}\nMetformin is cleared renally [c1]."
+    sync_out, sync_flags = gate_answer_text(raw, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(raw, chunks)
+
+    assert sync_out == raw
+    assert stream_out == raw
+    assert kept == 1
+    assert sync_flags == []
+    assert stream_flags == []

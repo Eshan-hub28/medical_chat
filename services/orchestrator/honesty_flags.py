@@ -609,6 +609,20 @@ NEUTRAL_STRUCTURAL_WORDS: frozenset[str] = frozenset(
         "forms",
         "form",
         "available",
+        "impact",
+        "modification",
+        "modifications",
+        "important",
+        "adjustment",
+        "adjustments",
+        "guidance",
+        "guidelines",
+        "body",
+        "volume",
+        "duration",
+        "timing",
+        "precaution",
+        "contraindication",
     }
 )
 
@@ -856,6 +870,7 @@ class SentenceStreamGate:
         self._sentence_idx = 0
         self.flags: list[HonestyFlag] = []
         self.kept_cited_count = 0
+        self.saw_sentinel = False
 
         # Statement-gate state machine (only used when statement_gate=True)
         self._has_emitted_kept = False
@@ -999,6 +1014,7 @@ class SentenceStreamGate:
             is_whole_line=is_whole_line,
         )
         if kind == "DROP_SILENT":
+            self.saw_sentinel = True
             return ""
         out: list[str] = []
 
@@ -1231,6 +1247,12 @@ class SentenceStreamGate:
                     self._run_has_sentence = False
                     self._post_run_ws.clear()
             self._pending_ws.clear()
+            if self.saw_sentinel and self.kept_cited_count == 0:
+                self.flags = [
+                    flag
+                    for flag in self.flags
+                    if flag.flag_type not in ("uncited_statement_removed", "uncited_dose_removed")
+                ]
         return "".join(out)
 
 
