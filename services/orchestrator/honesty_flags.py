@@ -33,6 +33,7 @@ from .models import (
 REMOVED_UNCITED_DOSE_TEXT = "[Removed: numeric statement without a cited source]"
 REMOVED_UNCITED_TABLE_ROW_TEXT = "| [Removed: numeric statement without a cited source] |"
 REMOVED_UNCITED_STATEMENT_TEXT = "[Removed: statement without a cited source]"
+NO_ANSWER_IN_SOURCES = "NO_ANSWER_IN_SOURCES"
 _REMOVED_MARKER_TEXTS: frozenset[str] = frozenset(
     {
         REMOVED_UNCITED_DOSE_TEXT,
@@ -753,6 +754,8 @@ def _is_valid_cited_piece(
 
 def _is_withheld_structural_line(stripped: str) -> bool:
     """Return True if an uncited line is a markdown heading or bold-only label."""
+    if NO_ANSWER_IN_SOURCES in stripped:
+        return False
     if _MARKDOWN_HEADING_RE.match(stripped):
         return True
     bold_match = _BOLD_ONLY_LINE_RE.match(stripped)
@@ -784,6 +787,7 @@ def classify_statement_piece(
     *,
     dose_flag: HonestyFlag | None,
     chunk_map: dict[str, CitationMetadata],
+    is_whole_line: bool = True,
 ) -> str:
     """Classify a post-number-gate segment for the D-055/D-062 statement gate."""
     if dose_flag is not None:
@@ -791,6 +795,8 @@ def classify_statement_piece(
     stripped = piece.strip()
     if not stripped:
         return "BLANK"
+    if is_whole_line and stripped == NO_ANSWER_IN_SOURCES:
+        return "DROP_SILENT"
     cleaned = _strip_line_start_prefixes(stripped)
     if stripped in _REMOVED_MARKER_TEXTS or cleaned in _REMOVED_MARKER_TEXTS:
         if stripped in (REMOVED_UNCITED_DOSE_TEXT, REMOVED_UNCITED_TABLE_ROW_TEXT):
@@ -981,10 +987,19 @@ class SentenceStreamGate:
         )
         return False
 
-    def _step_statement_gate(self, raw_piece: str, sep_after: str) -> str:
+    def _step_statement_gate(
+        self, raw_piece: str, sep_after: str, *, is_whole_line: bool = False
+    ) -> str:
         gated, dose_flag = self._gate_piece(raw_piece)
         piece_idx = self._sentence_idx - 1
-        kind = classify_statement_piece(gated, dose_flag=dose_flag, chunk_map=self._chunk_map)
+        kind = classify_statement_piece(
+            gated,
+            dose_flag=dose_flag,
+            chunk_map=self._chunk_map,
+            is_whole_line=is_whole_line,
+        )
+        if kind == "DROP_SILENT":
+            return ""
         out: list[str] = []
 
         if self._pending_table_row is not None:
@@ -1132,7 +1147,7 @@ class SentenceStreamGate:
                 piece = line[pos : match.end(1)]
                 sep = match.group(2)
                 if self._statement_gate:
-                    emitted = self._step_statement_gate(piece, sep)
+                    emitted = self._step_statement_gate(piece, sep, is_whole_line=False)
                     if emitted:
                         out.append(emitted)
                 else:
@@ -1145,7 +1160,9 @@ class SentenceStreamGate:
         tail = line[pos:]
         if include_newline_on_tail:
             if self._statement_gate:
-                emitted = self._step_statement_gate(tail, "\n")
+                emitted = self._step_statement_gate(
+                    tail, "\n", is_whole_line=self._at_line_start
+                )
                 if emitted:
                     out.append(emitted)
             else:
@@ -1188,7 +1205,9 @@ class SentenceStreamGate:
                 out.append(done_prefix)
             if self._statement_gate:
                 if tail:
-                    tail_out = self._step_statement_gate(tail, "")
+                    tail_out = self._step_statement_gate(
+                        tail, "", is_whole_line=self._at_line_start
+                    )
                     if tail_out:
                         out.append(tail_out)
             else:
@@ -1300,6 +1319,8 @@ def check_honesty_flags(
 
     # 2. Unsupported-claim & 3. Guideline-origin checkers per sentence
     for idx, sentence in enumerate(sentences):
+        if sentence.strip() in _EXACT_SYSTEM_EXEMPT_TEXTS:
+            continue
         valid_cids = _extract_valid_citations(sentence, chunk_map)
 
         # Unsupported-claim checker (NEVER on a sentence flagged with evidence_conflict)

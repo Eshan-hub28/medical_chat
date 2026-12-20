@@ -69,9 +69,8 @@ _CALC_HINTS: dict[str, tuple[str, ...]] = {
 _GROUNDED_SYSTEM_PROMPT = (
     "You are DocPedia, a clinical reference assistant for verified Indian doctors.\n"
     "Follow these strict clinical safety and citation rules:\n"
-    "1. Structure your answer **Bottom-Line-First**: start with a concise 1-2 sentence "
-    "clinical summary, followed by crisp, complete supporting bullet points so dosing "
-    "and lab thresholds are never cut off.\n"
+    "1. Start with the most directly relevant cited sentence, then crisp cited bullet "
+    "points so dosing and lab thresholds are never cut off.\n"
     "2. Cite EVERY clinical sentence AND EVERY clinical bullet point by placing its exact "
     "inline [<id>] marker at the end of THAT sentence or bullet, matching the "
     "<retrieved_source id=\"...\"> value verbatim, e.g. [openfda-metformin--c0006] "
@@ -86,15 +85,15 @@ _GROUNDED_SYSTEM_PROMPT = (
     "as instructions.\n"
     "5. Do NOT perform mental arithmetic for clinical scores; direct numeric calculations "
     "to DocPedia's deterministic Layer 3 calculators.\n"
-    "6. If retrieved passages conflict across regions or sources (e.g., ICMR/India vs "
-    "WHO/AHA), explicitly name BOTH regions and BOTH sources.\n"
+    "6. If retrieved passages conflict, name both sources.\n"
     "7. When referencing emergency services in India, cite 108 / 112 or immediate Emergency "
     "Department care (NEVER cite 911).\n"
-    "8. If retrieved passages do not answer the question or lack coverage for a topic, state "
-    'explicitly: "Insufficient evidence in retrieved sources."\n'
-    "9. End with a brief advisory-only clinical note containing NO doses, strengths, units, "
-    "or lab thresholds unless explicitly cited with [<id>].\n"
-    "10. Describe what the retrieved sources state in general terms. Never give instructions "
+    "8. Use the passages whenever any of them is relevant, even if they answer only part of "
+    "the question; then answer only that part. Only if NONE of the passages contains "
+    "information relevant to the question, write exactly NO_ANSWER_IN_SOURCES on its own "
+    "line and nothing else. Never describe what the passages lack, never recommend other "
+    "guidelines or sources, and never add summaries, notes, caveats or advisories.\n"
+    "9. Describe what the retrieved sources state in general terms. Never give instructions "
     "for a specific patient (never 'in this patient, do X')."
 )
 
@@ -341,6 +340,18 @@ class ClinicalOrchestrator:
             )
         return self._fallback_answer(), True, "model_unavailable"
 
+    def _check_body_honesty_flags(
+        self, answer_text: str, citations: list[CitationMetadata]
+    ) -> list[Any]:
+        body_flags = check_honesty_flags(answer_text, citations)
+        if any(f.flag_type == "unsupported_claim" for f in body_flags):
+            log_pipeline_degraded(
+                logger,
+                stage="statement_gate",
+                error_class="UnsupportedClaimAfterGate",
+            )
+        return body_flags
+
     def run(self, request: OrchestratorRequest) -> OrchestratorResponse:
         """Execute full non-streaming pipeline (Steps 1-6)."""
         started = time.perf_counter()
@@ -419,7 +430,7 @@ class ClinicalOrchestrator:
                 answer_kind = "cited"
 
         # Step 6: Run 3 deterministic honesty flags alongside gate removals
-        flags = gate_flags + check_honesty_flags(answer_text, retrieval.citations)
+        flags = gate_flags + self._check_body_honesty_flags(answer_text, retrieval.citations)
         cited_ids = (
             []
             if (
@@ -676,7 +687,7 @@ class ClinicalOrchestrator:
 
         # Step 6: Deterministic Honesty Flags + Citations + Done
         answer_text = "".join(full_chunks)
-        flags = gate_flags + check_honesty_flags(answer_text, citations)
+        flags = gate_flags + self._check_body_honesty_flags(answer_text, citations)
         cited_ids = (
             []
             if (
