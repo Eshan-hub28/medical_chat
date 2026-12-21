@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -11,7 +10,6 @@ from collections.abc import Callable, Iterator
 from typing import Any
 
 from .bedrock_config import (
-    build_fast_bedrock_client,
     build_json_answer_bedrock_client,
     build_stream_answer_bedrock_client,
     log_bedrock_retried_if_any,
@@ -221,7 +219,6 @@ class ClinicalOrchestrator:
         self.retriever = retriever or HybridRetriever(aws_region=self.aws_region)
         self._stream_answer_bedrock_client = bedrock_client
         self._json_answer_bedrock_client = bedrock_client
-        self._classifier_bedrock_client = bedrock_client
 
     def _get_stream_answer_bedrock_client(self) -> Any:
         if self._stream_answer_bedrock_client is None:
@@ -233,13 +230,8 @@ class ClinicalOrchestrator:
             self._json_answer_bedrock_client = build_json_answer_bedrock_client(self.aws_region)
         return self._json_answer_bedrock_client
 
-    def _get_classifier_bedrock_client(self) -> Any:
-        if self._classifier_bedrock_client is None:
-            self._classifier_bedrock_client = build_fast_bedrock_client(self.aws_region)
-        return self._classifier_bedrock_client
-
     def classify_query(self, query: str, specialty_hint: str | None = None) -> QueryClassification:
-        """Step 3: Query understanding via Haiku 4.5 (with deterministic fallback)."""
+        """Step 3: Deterministic keyword query understanding (code-only, no Bedrock call)."""
         lowered = query.lower()
         diagnosis_blocked = (not self.enable_diagnosis_cds) and bool(
             _DIAGNOSIS_CDS_RE.search(query)
@@ -251,57 +243,12 @@ class ClinicalOrchestrator:
                 calc_hint = calc_id
                 break
 
-        fallback_intent: Any = "calculator" if calc_hint else "clinical_qa"
+        intent: Any = "calculator" if calc_hint else "clinical_qa"
         if any(w in lowered for w in ("dose", "dosing", "contraindication", "interaction", "mg")):
-            fallback_intent = "drug_info"
-
-        try:
-            client = self._get_classifier_bedrock_client()
-            resp = client.converse(
-                modelId=self.fast_model_id,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "text": (
-                                    "Classify this clinician query into JSON with keys: "
-                                    'intent ("clinical_qa" | "drug_info" | "calculator" | '
-                                    '"out_of_scope"), specialty (string), entities '
-                                    "(list of strings). "
-                                    f"Query: {query}"
-                                )
-                            }
-                        ],
-                    }
-                ],
-                inferenceConfig={"maxTokens": 200, "temperature": 0.0},
-            )
-            log_bedrock_retried_if_any(logger, stage="classifier", response=resp)
-            text = resp["output"]["message"]["content"][0]["text"]
-            m = re.search(r"\{.*\}", text, re.DOTALL)
-            if m:
-                parsed = json.loads(m.group(0))
-                intent = parsed.get("intent", fallback_intent)
-                if intent not in {"clinical_qa", "drug_info", "calculator", "out_of_scope"}:
-                    intent = fallback_intent
-                return QueryClassification(
-                    intent=intent,
-                    specialty=specialty_hint or str(parsed.get("specialty", "general_medicine")),
-                    entities=[str(e) for e in parsed.get("entities", [])[:10]],
-                    calculator_hint=calc_hint,
-                    diagnosis_cds_blocked=diagnosis_blocked,
-                )
-        except Exception as exc:
-            log_pipeline_degraded(
-                logger,
-                stage="classifier",
-                error_class=type(exc).__name__,
-                exc=exc,
-            )
+            intent = "drug_info"
 
         return QueryClassification(
-            intent=fallback_intent,
+            intent=intent,
             specialty=specialty_hint or "general_medicine",
             entities=[],
             calculator_hint=calc_hint,
@@ -389,23 +336,8 @@ class ClinicalOrchestrator:
                 fallback_used=False,
             )
 
-        # Step 3: Query classification
+        # Step 3: Query classification (deterministic code-only, never out_of_scope)
         classification = self.classify_query(request.query, request.specialty)
-        if classification.intent == "out_of_scope":
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            return OrchestratorResponse(
-                answer=(
-                    "Out of scope (SR-11): DocPedia answers clinician medical reference "
-                    "queries grounded in approved guidelines and drug references."
-                ),
-                red_flag=red_flag,
-                citations=[],
-                honesty_flags=[],
-                classification=classification,
-                index_version="out-of-scope",
-                latency_ms=latency_ms,
-                fallback_used=False,
-            )
 
         # Step 4: Hybrid retrieval + diversity + 6-tier ordering
         retrieval = self.retriever.retrieve(request.query)
@@ -518,32 +450,8 @@ class ClinicalOrchestrator:
             }
             return
 
-        # Step 3: Query classification
+        # Step 3: Query classification (deterministic code-only, never out_of_scope)
         classification = self.classify_query(request.query, request.specialty)
-        if classification.intent == "out_of_scope":
-            refusal = (
-                "Out of scope (SR-11): DocPedia answers clinician medical reference "
-                "queries grounded in approved guidelines and drug references."
-            )
-            yield {"event": "token", "data": {"text": refusal}}
-            yield {"event": "citations", "data": []}
-            yield {"event": "honesty_flags", "data": []}
-            yield {
-                "event": "done",
-                "data": {
-                    "index_version": "out-of-scope",
-                    "cited_chunk_ids": [],
-                    "retrieved_chunk_ids": [],
-                    "honesty_flags": [],
-                    "intent": classification.intent,
-                    "latency_ms": int((time.perf_counter() - started) * 1000),
-                    "fallback_used": False,
-                    "truncated": False,
-                    "degraded_reason": None,
-                    "answer_kind": None,
-                },
-            }
-            return
 
         # Step 4: Hybrid retrieval (with live waking status events in stream-Lambda mode)
         if wait_for_waking:

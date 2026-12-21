@@ -4021,8 +4021,9 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
 
   it("renders NO_LIBRARY_SOURCE_TEXT as normal plain text without removed badges or flags", async () => {
     cognitoAuth.saveStoredSession(TEST_SESSION);
+    // D-072: updated NO_LIBRARY_SOURCE_TEXT copy
     const noLibraryText =
-      "DocPedia's library has no source that answers this question, so no clinical information is shown. The absence of a warning here does NOT mean that a drug or treatment is safe for this use.";
+      "DocPedia's library has no source that answers this question, so no clinical information is shown. DocPedia answers clinical reference questions from its approved library only. The absence of a warning here does NOT mean that a drug or treatment is safe for this use.";
     vi.stubGlobal(
       "fetch",
       vi.fn().mockImplementation((url: string, init?: RequestInit) => {
@@ -4108,8 +4109,9 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
 
   it("Part 2d: rejects model-crafted #removed-uncited with extra text, badges statement marker in history, and shows group label on NO_LIBRARY_SOURCE_TEXT", async () => {
     cognitoAuth.saveStoredSession(TEST_SESSION);
+    // D-072: updated NO_LIBRARY_SOURCE_TEXT copy
     const noLibraryText =
-      "DocPedia's library has no source that answers this question, so no clinical information is shown. The absence of a warning here does NOT mean that a drug or treatment is safe for this use.";
+      "DocPedia's library has no source that answers this question, so no clinical information is shown. DocPedia answers clinical reference questions from its approved library only. The absence of a warning here does NOT mean that a drug or treatment is safe for this use.";
     let chatTurn = 0;
 
     vi.stubGlobal(

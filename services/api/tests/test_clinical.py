@@ -549,7 +549,8 @@ def test_gap31_clinical_chat_json_omits_classification_entities_and_specialty(
     )
     assert resp.status_code == 200
     body = resp.json()
-    assert body["intent"] == "drug_info"
+    # D-072: deterministic classify_query maps "eGFR" -> "calculator" (no LLM classifier override)
+    assert body["intent"] == "calculator"
     assert "classification" not in body
     assert "entities" not in body
     assert "specialty" not in body

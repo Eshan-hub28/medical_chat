@@ -32,7 +32,8 @@ RETRIEVAL_UNAVAILABLE_TEXT = (
 )
 NO_LIBRARY_SOURCE_TEXT = (
     "DocPedia's library has no source that answers this question, so no clinical "
-    "information is shown. The absence of a warning here does NOT mean that a drug "
+    "information is shown. DocPedia answers clinical reference questions from its "
+    "approved library only. The absence of a warning here does NOT mean that a drug "
     "or treatment is safe for this use."
 )
 
