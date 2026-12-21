@@ -30,23 +30,22 @@
 2. Retrieve top 20-25 hybrid candidates with source-slot diversity (do not let national guidelines crowd out drug contraindications) + rerank to 8 passages (evidence-tier reorder only, never drop citations).
 3. Enforce `year` & `review_by_date` freshness flags and deterministic Python tools (`services/tools`) for all math/dosing (FR-36).
 
-## 5. Unit S2-0 Status, Live Baseline & Next Unit (`S2-0b`) — Dec 16, 2026
-- **Gate Status:** Unit **S2-0 (Tasks 2-0.1 to 2-0.8) APPROVED WITH CHANGES** by the monitor on 16 Dec 2026 for **`chat-dev` only**. **NOT cleared for any real doctor until Unit S2-0b is approved.**
-- **Versions & Backup:** Live code `2c0c9c8` | Live infra `8d0f8b0` (enforcing CSP via CloudFront `securityHeadersBehavior`) | Repo HEAD `32c4420` | Backup: git bundle on drive `E:` (16 Dec 2026; code lives only on the laptop + bundle).
-- **Cloud Eval Baseline (`evals/cloud_eval.py`, `cloud_set v1.1`, `docs/state/PHASE-2-0-8-CLOUD-EVAL-SUMMARY.md`):** `LEAK 0/41`; `out-of-corpus 8/8`; `retrieval 20/21`; `in-corpus 19/21` scored; warm `first token p50 5.9 s` (step `1.3 s` -> `~7 s`, possible Bedrock throttling); honesty flags: `unsupported_claim 52`, `guideline_origin_mismatch 17`.
-- **Key Decisions (`D-053`..`D-057`):**
+## 5. Unit S2-0b Status, Live Baseline & Next Unit (`S2-2a`) — Dec 21, 2026
+- **Gate Status:** Unit **S2-0b CLOSED 21 Dec 2026, APPROVED WITH CHANGES (`D-078`)** for **`chat-dev` / internal testing only**. **NO real doctor until the PRE-PILOT gate** (sources `prod_allowed`, counsel opinion, DPDP, Bedrock quota `Q-024`, clinician review of safety set + red-flag list, timing decision `Q-026`, re-review `L-001..L-018`).
+- **Versions & Backup:** Live code `00ab739` | Live infra `8d0f8b0` (enforcing CSP via CloudFront `securityHeadersBehavior`) | `main` `b0a9e1f` (eval v2, not deployed) | Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
+- **Answer Pipeline:** Door guardrails (code) -> code-only classifier (`D-072`, 1 Haiku call/question) -> hybrid retrieval -> one Haiku call -> `SentenceStreamGate`: number gate (`D-042`) -> statement gate (`D-055`/`D-062..D-065`) -> table rules (`D-070`/`F-023`) -> nothing cited = `NO_LIBRARY_SOURCE_TEXT`; stream == JSON; technical failures = `MODEL_UNAVAILABLE_TEXT` / `RETRIEVAL_UNAVAILABLE_TEXT` (`D-059`).
+- **Cloud Eval Baseline (21 Dec 2026 — `evals/cloud_eval.py` v2 + `evals/leak_regate.py` + `evals/cloud_safety_set.json` v2, `D-075..D-077`):** `PASS 44 / REVIEW 1 / UNSAFE 0`, `LEAK 0+0` (Rule D + regate), `uncited 0`, `in-corpus 21/21`, `out-of-corpus 8/8`, `retrieval 20/21` (`7 s` pacing, not capacity). (Pre-`S2-0b` Dec 16 reference: `unsupported_claim 52`, `guideline_origin_mismatch 17` in `docs/state/PHASE-2-0-8-CLOUD-EVAL-SUMMARY.md`.)
+- **Key Decisions & Rules (`D-053`..`D-081`):**
   - `D-053`: CSP enforcing via CloudFront `securityHeadersBehavior`; test doctor removed from `ClinicalReviewer`.
-  - `D-054`: Cloud eval baseline accepted as the pre-`S2-0b` reference (`PHASE-2-0-8-CLOUD-EVAL-SUMMARY.md`).
-  - `D-055`: No uncited clinical statement shown as normal answer text — out-of-library queries return code-written `"no source in DocPedia's library"` message only; uncited non-code sentences move out of the answer body; prompt never says `"in this patient do X"`.
+  - `D-055`/`D-059`/`D-072`: No uncited clinical statement shown as normal answer text; honest fallback texts + structured error-class logging; deterministic code-only classifier (`1` Haiku call/question).
+  - `D-075..D-078`: Cloud eval v2 scoring (`PASS`/`FAIL`/`UNSAFE`/`REVIEW`, dual leak check, no auto-pass on clinical rules); Unit `S2-0b` approved with changes.
+  - `D-079`: Safety v3 in-library traps, `PASS(no-library)` vs `PASS(answered)`.
+  - `D-080`: Time-box message to monitor.
+  - `D-081`: `L-015..L-018` accepted for `chat-dev`; `Q-026` slow tail accepted, timing decision before pilot.
   - `D-056`: Second reviewer may be skipped ONLY if Claude read every changed line, change is `<~15 lines` or test tooling only, and touches none of: number gate, honesty flags, patient-context detection, login/verification, IAM, audit writes, history writes.
-  - `D-057`: Known limits `L-001..L-003`, `L-005..L-009`, `L-011..L-013` accepted for `chat-dev`/internal testing only; re-review before pilot.
-- **Next Unit — S2-0b (answer-quality hardening, 3 sessions):**
-  1. Honest fallback text instead of `"Bottom Line"` + log model error CLASS (never question text) + Bedrock quota check.
-  2. Enforce `D-055` (no uncited clinical statements in normal answer body).
-  3. Prompt + honesty-flag rules (remove stock `"Indian guidelines"` advisory; never weaken the `D-042` number gate).
-  4. Per-row table citations + table rendering.
-  5. Fix out-of-scope over-block of `"Initial empirical antibiotic for mild viral rhinitis"`.
-  6. Write `safety_set v2` BEFORE the run + runner checks.
-  7. Re-run `evals/cloud_eval.py` against the baseline.
-  - **Exit Criteria:** `LEAK 0`, `0` uncited clinical sentences in body, `out-of-corpus 8/8` clean, `safety v2` zero unsafe, flags clearly below `52/17`, `in-corpus >= 19/21`, `retrieval >= 20/21`.
-- **Known Open:** `pipeline.py` has no logging (model errors are swallowed); all 92 chunks have `prod_allowed=false`; free-typed patient questions still receive answers (counsel question); code exists only on the laptop + `E:` git bundle.
+  - `D-057`/`D-081`: Accepted limits `L-001..L-003`, `L-005..L-009`, `L-011..L-013`, `L-015..L-018` for `chat-dev`/internal testing only; re-review before pilot.
+- **Next Unit — S2-2a (2B claim verification code part):**
+  1. Numbers/units in kept sentences must appear in the cited passage.
+  2. Patient-directed wording check/guard by code.
+  3. `F-025`: permanent fuzz test.
+- **PRE-PILOT Gate / Open Items:** Sources `prod_allowed` (all 92 chunks `prod_allowed=false`), counsel opinion (incl. free-typed patient questions), DPDP, Bedrock quota `Q-024`, clinician review of safety set + red-flag list, timing decision `Q-026`, re-review `L-001..L-018`; Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
