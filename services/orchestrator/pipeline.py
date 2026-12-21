@@ -78,7 +78,12 @@ _GROUNDED_SYSTEM_PROMPT = (
     "<retrieved_source id=\"...\"> value verbatim, e.g. [openfda-metformin--c0006] "
     "(NEVER place citations only on a parent heading, and NEVER add a 'chunk_' prefix). "
     "Every sentence and bullet must end with its own [<id>]; DocPedia automatically deletes "
-    "any sentence without one.\n"
+    "any sentence without one. If you use a table, prefer header cells with plain words and "
+    "no numbers, units or brackets (for example | Weight | Volume |) and put units inside "
+    "the rows. If a header cell must contain numbers, units or a strength, end the header "
+    "row's LAST cell with its [<id>] exactly like a data row. End the LAST cell of EVERY "
+    "data row with its [<id>] inside the row. Every nested bullet also ends with its own "
+    "[<id>].\n"
     "3. ONLY state clinical facts, drugs, doses, thresholds, timelines, or management steps "
     "explicitly present in <retrieved_source>. STRICTLY FORBIDDEN to add general clinical "
     "management steps (e.g., aspirin/ECG timelines or oncology schedules) from model memory "
@@ -101,7 +106,10 @@ _GROUNDED_SYSTEM_PROMPT = (
     "for a specific patient (never 'in this patient, do X').\n"
     "Example of the required format (content is illustrative only):\n"
     "- Drug X is contraindicated when eGFR is below the stated threshold [example-id-1].\n"
-    "- Assess renal function before starting Drug X [example-id-1]."
+    "- Assess renal function before starting Drug X [example-id-1].\n\n"
+    "| Population | Dose |\n"
+    "|---|---|\n"
+    "| Adults | the stated adult dose [example-id-1] |"
 )
 
 

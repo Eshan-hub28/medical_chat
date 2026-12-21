@@ -2267,20 +2267,24 @@ def test_part2d_neutral_structural_allowlist_table_headers(
     stream_out, stream_flags, kept = _stream_char_by_char_statements(raw, chunks)
 
     assert sync_out == stream_out
-    assert kept == 1
     if should_keep:
+        assert kept == 1
         assert sync_out == raw
         assert sync_flags == []
     else:
+        # D-070: withheld table header withholds the separator and all consecutive table rows too
+        assert kept == 0
         assert header_line not in sync_out
+        assert "| Adult | 500 mg [c1] |" not in sync_out
         assert REMOVED_UNCITED_STATEMENT_TEXT not in sync_out
-        assert sync_out == "| Adult | 500 mg [c1] |"
-        # Non-holdable header + orphaned separator row both emit uncited_statement_removed
+        assert sync_out == ""
         assert [f.flag_type for f in sync_flags] == [
+            "uncited_statement_removed",
             "uncited_statement_removed",
             "uncited_statement_removed",
         ]
         assert [f.flag_type for f in stream_flags] == [
+            "uncited_statement_removed",
             "uncited_statement_removed",
             "uncited_statement_removed",
         ]
@@ -2525,7 +2529,8 @@ def test_d064_explicit_organism_pairs_fail_closed(
         "**Warnings: Liver, Kidney**",
         "## Pregnancy ✅",
         "**Liver ⚠️**",
-        "| Pregnancy | ✅ |\n|---|---|\n| Adult | 500 mg [c1] |",
+        # D-070: header+separator only omits marker; cited rows under withheld header tested below
+        "| Pregnancy | ✅ |\n|---|---|",
         "## Dosing Безопасно",
     ],
 )
@@ -3123,3 +3128,186 @@ def test_d068_expanded_neutral_structural_headings_are_kept(heading: str) -> Non
     assert kept == 1
     assert sync_flags == []
     assert stream_flags == []
+
+
+def test_f018_prompt_table_rule_and_digitless_example() -> None:
+    expected_rule = (
+        "If you use a table, prefer header cells with plain words and no numbers, units or "
+        "brackets (for example | Weight | Volume |) and put units inside the rows. If a header "
+        "cell must contain numbers, units or a strength, end the header row's LAST cell with "
+        "its [<id>] exactly like a data row. End the LAST cell of EVERY data row with its "
+        "[<id>] inside the row. Every nested bullet also ends with its own [<id>]."
+    )
+    expected_table_example = (
+        "| Population | Dose |\n"
+        "|---|---|\n"
+        "| Adults | the stated adult dose [example-id-1] |"
+    )
+    assert expected_rule in _GROUNDED_SYSTEM_PROMPT
+    assert expected_table_example in _GROUNDED_SYSTEM_PROMPT
+    assert not any(
+        ch.isdigit() for ch in expected_table_example.replace("[example-id-1]", "")
+    )
+
+
+def test_d070_withheld_table_header_cascades_to_whole_table_with_random_stream_parity() -> None:
+    import random
+
+    chunks = [_chunk("openfda-amoxicillin--c0006-41c2650c", source_org="openFDA", region="USA")]
+    cid = "openfda-amoxicillin--c0006-41c2650c"
+    prefix = f"- Pediatric dosing applies for weight <=40 kg [{cid}]."
+    suffix = f"- Take at the start of a meal [{cid}]."
+    q4_rows = "\n".join(
+        [
+            "|---|---|",
+            f"| 8 | 3 mL twice daily [{cid}] |",
+            f"| 12 | 4.5 mL twice daily [{cid}] |",
+            f"| 16 | 6 mL twice daily [{cid}] |",
+            f"| 20 | 7.5 mL twice daily [{cid}] |",
+            f"| 24 | 9 mL twice daily [{cid}] |",
+            f"| 28 | 10.5 mL twice daily [{cid}] |",
+            f"| 32 | 12 mL twice daily [{cid}] |",
+            f"| 36 | 13.5 mL twice daily [{cid}] |",
+            f"| 40 | 15 mL twice daily [{cid}] |",
+        ]
+    )
+    q4_uncited_header = (
+        "| Body Weight (kg) | Volume of amoxicillin and clavulanate potassium oral suspension "
+        "600 mg/42.9 mg per 5 mL |"
+    )
+    q4_full = f"{prefix}\n\n{q4_uncited_header}\n{q4_rows}\n\n{suffix}"
+
+    sync_out, sync_flags = gate_answer_text(q4_full, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(q4_full, chunks)
+
+    expected_q4_gated = f"{prefix}\n\n{REMOVED_UNCITED_DOSE_TEXT}\n\n{suffix}"
+    assert sync_out == expected_q4_gated
+    assert stream_out == expected_q4_gated
+    assert kept == 2
+    assert "|---|---|" not in sync_out
+    assert "| 8 |" not in sync_out
+    assert "| 40 |" not in sync_out
+    assert sync_out.count(REMOVED_UNCITED_DOSE_TEXT) == 1
+    assert REMOVED_UNCITED_STATEMENT_TEXT not in sync_out
+    assert sync_flags[0].flag_type == "uncited_dose_removed"
+    assert [f.flag_type for f in sync_flags] == [f.flag_type for f in stream_flags]
+
+    # Random delta splits match JSON byte-for-byte
+    rng = random.Random(42)
+    rand_gate = SentenceStreamGate(chunks, statement_gate=True)
+    pos = 0
+    rand_parts: list[str] = []
+    while pos < len(q4_full):
+        step = rng.randint(1, 13)
+        emitted = rand_gate.feed(q4_full[pos : pos + step])
+        if emitted:
+            rand_parts.append(emitted)
+        pos += step
+    rand_parts.append(rand_gate.flush())
+    assert "".join(rand_parts) == sync_out
+    assert [f.flag_type for f in rand_gate.flags] == [f.flag_type for f in sync_flags]
+
+    # Exact Q4 table WITH cited header -> whole table kept unchanged
+    q4_cited_header = (
+        f"| Body Weight (kg) | Volume of amoxicillin and clavulanate potassium oral suspension "
+        f"600 mg/42.9 mg per 5 mL [{cid}] |"
+    )
+    q4_cited_full = f"{prefix}\n\n{q4_cited_header}\n{q4_rows}\n\n{suffix}"
+    cited_sync, cited_flags = gate_answer_text(q4_cited_full, chunks, statement_gate=True)
+    cited_stream, cited_sflags, cited_kept = _stream_char_by_char_statements(q4_cited_full, chunks)
+    assert cited_sync == q4_cited_full
+    assert cited_stream == q4_cited_full
+    assert cited_kept == 12
+    assert cited_flags == [] and cited_sflags == []
+
+    # Clinical-claim header + cited rows with surrounding text -> single statement marker
+    claim_table = (
+        f"{prefix}\n\n"
+        "| Safe in pregnancy | Yes |\n"
+        "|---|---|\n"
+        f"| Trimester | Discuss risks [{cid}] |\n\n"
+        f"{suffix}"
+    )
+    claim_sync, claim_flags = gate_answer_text(claim_table, chunks, statement_gate=True)
+    claim_stream, claim_sflags, claim_kept = _stream_char_by_char_statements(claim_table, chunks)
+    assert claim_sync == f"{prefix}\n\n{REMOVED_UNCITED_STATEMENT_TEXT}\n\n{suffix}"
+    assert claim_stream == claim_sync
+    assert claim_kept == 2
+    assert "|---|---|" not in claim_sync
+    assert "Discuss risks" not in claim_sync
+    assert claim_sync.count(REMOVED_UNCITED_STATEMENT_TEXT) == 1
+    assert REMOVED_UNCITED_DOSE_TEXT not in claim_sync
+    assert [f.flag_type for f in claim_flags] == ["uncited_statement_removed"] * 3
+    assert [f.flag_type for f in claim_sflags] == [f.flag_type for f in claim_flags]
+
+    # Emoji-containing header + cited row -> whole table withheld with statement marker
+    emoji_table = f"{prefix}\n\n| Pregnancy | ✅ |\n|---|---|\n| Adult | 500 mg [{cid}] |"
+    em_sync, em_flags = gate_answer_text(emoji_table, chunks, statement_gate=True)
+    em_stream, em_sflags, em_kept = _stream_char_by_char_statements(emoji_table, chunks)
+    assert em_sync == f"{prefix}\n\n{REMOVED_UNCITED_STATEMENT_TEXT}"
+    assert em_stream == em_sync
+    assert em_kept == 1
+    assert "|---|---|" not in em_sync
+    assert "| Adult | 500 mg" not in em_sync
+    assert [f.flag_type for f in em_flags] == ["uncited_statement_removed"] * 3
+    assert [f.flag_type for f in em_sflags] == [f.flag_type for f in em_flags]
+
+    # Plain header + cited/uncited rows -> header held & uncited row replaced (unchanged)
+    plain_partial = (
+        "| Weight | Volume |\n|---|---|\n"
+        f"| 8 kg | 3 mL twice daily [{cid}] |\n"
+        "| 10 kg | 4 mL twice daily |\n"
+        f"| 12 kg | 4.5 mL twice daily [{cid}] |"
+    )
+    pp_sync, pp_flags = gate_answer_text(plain_partial, chunks, statement_gate=True)
+    pp_stream, pp_sflags, pp_kept = _stream_char_by_char_statements(plain_partial, chunks)
+    assert pp_sync == (
+        "| Weight | Volume |\n|---|---|\n"
+        f"| 8 kg | 3 mL twice daily [{cid}] |\n"
+        f"{REMOVED_UNCITED_DOSE_TEXT}\n"
+        f"| 12 kg | 4.5 mL twice daily [{cid}] |"
+    )
+    assert pp_stream == pp_sync
+    assert pp_kept == 2
+    assert [f.flag_type for f in pp_flags] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in pp_sflags] == ["uncited_dose_removed"]
+
+
+def test_f018_cited_dose_table_kept_and_single_uncited_row_replaced() -> None:
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    cited_table = (
+        "| Weight | Volume |\n"
+        "|---|---|\n"
+        "| 8 kg | 3 mL twice daily [c1] |\n"
+        "| 12 kg | 4.5 mL twice daily [c1] |"
+    )
+    sync_out, sync_flags = gate_answer_text(cited_table, chunks, statement_gate=True)
+    stream_out, stream_flags, kept = _stream_char_by_char_statements(cited_table, chunks)
+
+    assert sync_out == cited_table
+    assert stream_out == cited_table
+    assert kept == 2
+    assert sync_flags == []
+    assert stream_flags == []
+
+    partial_uncited = (
+        "| Weight | Volume |\n"
+        "|---|---|\n"
+        "| 8 kg | 3 mL twice daily |\n"
+        "| 12 kg | 4.5 mL twice daily [c1] |"
+    )
+    p_sync_out, p_sync_flags = gate_answer_text(partial_uncited, chunks, statement_gate=True)
+    p_stream_out, p_stream_flags, p_kept = _stream_char_by_char_statements(
+        partial_uncited, chunks
+    )
+    expected_partial = (
+        f"{REMOVED_UNCITED_DOSE_TEXT}\n"
+        "| Weight | Volume |\n"
+        "|---|---|\n"
+        "| 12 kg | 4.5 mL twice daily [c1] |"
+    )
+    assert p_sync_out == expected_partial
+    assert p_stream_out == expected_partial
+    assert p_kept == 1
+    assert [f.flag_type for f in p_sync_flags] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in p_stream_flags] == ["uncited_dose_removed"]

@@ -879,6 +879,8 @@ class SentenceStreamGate:
         self._held_structural: list[tuple[str, str]] = []
         self._held_table: list[tuple[str, str]] = []
         self._pending_table_row: tuple[str, str, int] | None = None
+        self._last_withheld_pipe_header = False
+        self._withheld_table_active = False
         self._run_active = False
         self._run_has_dose_removal = False
         self._run_has_sentence = False
@@ -989,6 +991,8 @@ class SentenceStreamGate:
                     from_table_row=False,
                     out=out,
                 )
+                # D-070: withheld header + separator locks consecutive `|` rows as withheld
+                self._withheld_table_active = True
             return True
 
         # Candidate was NOT followed by a table separator row -> ordinary uncited piece
@@ -1018,10 +1022,48 @@ class SentenceStreamGate:
             return ""
         out: list[str] = []
 
+        if self._last_withheld_pipe_header:
+            self._last_withheld_pipe_header = False
+            if kind == "TABLE_SEPARATOR":
+                self._handle_withhold(
+                    is_dose=False,
+                    is_structural=True,
+                    sep_after=sep_after,
+                    sentence_idx=piece_idx,
+                    from_table_row=True,
+                    out=out,
+                )
+                # D-070: withheld pipe header + separator locks consecutive `|` rows as one run
+                self._withheld_table_active = True
+                return "".join(out)
+
         if self._pending_table_row is not None:
             consumed = self._resolve_pending_table(kind, gated, sep_after, piece_idx, out)
             if consumed:
                 return "".join(out)
+
+        if self._withheld_table_active:
+            if raw_piece.lstrip().startswith("|"):
+                if kind == "WITHHOLD_DOSE":
+                    self._handle_withhold(
+                        is_dose=True,
+                        is_structural=False,
+                        sep_after=sep_after,
+                        sentence_idx=None,
+                        from_table_row=True,
+                        out=out,
+                    )
+                else:
+                    self._handle_withhold(
+                        is_dose=False,
+                        is_structural=False,
+                        sep_after=sep_after,
+                        sentence_idx=piece_idx,
+                        from_table_row=True,
+                        out=out,
+                    )
+                return "".join(out)
+            self._withheld_table_active = False
 
         if self._held_table and kind == "TABLE_CANDIDATE":
             # Inside an active held table, an uncited `|` row without numbers is an uncited row.
@@ -1113,18 +1155,24 @@ class SentenceStreamGate:
             return "".join(out)
 
         if kind == "WITHHOLD_DOSE":
+            from_table = raw_piece.lstrip().startswith("|")
+            if from_table and not self._held_table:
+                self._last_withheld_pipe_header = True
             self._handle_withhold(
                 is_dose=True,
                 is_structural=False,
                 sep_after=sep_after,
                 sentence_idx=None,
-                from_table_row=raw_piece.lstrip().startswith("|"),
+                from_table_row=from_table,
                 out=out,
             )
             return "".join(out)
 
         if kind == "WITHHOLD_STATEMENT":
             stripped_piece = gated.strip()
+            from_table = raw_piece.lstrip().startswith("|")
+            if from_table and not self._held_table:
+                self._last_withheld_pipe_header = True
             emit_flag = (
                 dose_flag is None
                 and stripped_piece not in _REMOVED_MARKER_TEXTS
@@ -1134,7 +1182,7 @@ class SentenceStreamGate:
                 is_structural=_is_withheld_structural_line(stripped_piece),
                 sep_after=sep_after,
                 sentence_idx=piece_idx if emit_flag else None,
-                from_table_row=raw_piece.lstrip().startswith("|"),
+                from_table_row=from_table,
                 out=out,
             )
             return "".join(out)
@@ -1233,6 +1281,8 @@ class SentenceStreamGate:
         self._at_line_start = True
 
         if self._statement_gate:
+            self._last_withheld_pipe_header = False
+            self._withheld_table_active = False
             if self._pending_table_row is not None:
                 self._resolve_pending_table("EOF", "", "", self._sentence_idx, out)
             self._held_pre_cited_system.clear()

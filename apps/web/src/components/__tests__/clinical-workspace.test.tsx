@@ -4307,4 +4307,161 @@ describe("Phase 1 Task 1D: 3-Pane Clinical Workspace, Evidence Drawer, Calculato
     expect(screen.getByText(/^Uncited statements removed$/)).toBeInTheDocument();
     expect(screen.queryByTestId("uncited-removed-badge")).not.toBeInTheDocument();
   });
+
+  it("F-018: renders GFM tables with citation pills and amber removed-row badge, preserves clinicalUrlTransform rule, and keeps raw HTML as text", async () => {
+    cognitoAuth.saveStoredSession(TEST_SESSION);
+    let chatTurn = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/config.json") {
+          return Promise.resolve({
+            ok: true,
+            json: async () => ({
+              apiUrl: "http://localhost:8000",
+              cognitoUserPoolId: "ap-south-1_test",
+              cognitoClientId: "test-client",
+              awsRegion: "ap-south-1",
+              enableDiagnosisCds: false,
+            }),
+          });
+        }
+        if (url.endsWith("/me")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              sub: "sub-f018",
+              email: "dr.f018@hospital.in",
+              groups: ["VerifiedDoctor"],
+              profile: {
+                sub: "sub-f018",
+                email: "dr.f018@hospital.in",
+                full_name: "Dr. F018",
+                nmc_registration_no: "KMC/2021/1800",
+                state_medical_council: "Karnataka Medical Council",
+                specialty: "General / Internal Medicine",
+                verification_status: "VERIFIED",
+              },
+            }),
+          });
+        }
+        if (url === "http://localhost:8000/history" || url.startsWith("http://localhost:8000/history?")) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ conversations: [], next_token: null }),
+          });
+        }
+        if (url.endsWith("/clinical/chat") && init?.method === "POST") {
+          chatTurn += 1;
+          if (chatTurn === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              headers: new Headers({ "Content-Type": "application/json" }),
+              json: async () => ({
+                answer:
+                  "| Weight | Volume |\n" +
+                  "|---|---|\n" +
+                  "| 8 kg | 3 mL twice daily [c1] |\n" +
+                  "| [Removed: numeric statement without a cited source] | |\n" +
+                  "| 12 kg | 4.5 mL twice daily [c1] |\n\n" +
+                  "Reference links: www.example.com https://evil.example [blocked](javascript:alert(1))\n\n" +
+                  '<div data-testid="raw-html-probe">injected</div> <script>window.pwn=1</script>',
+                red_flag: { detected: false, category: null, banner: null, matched_terms: [] },
+                citations: [
+                  {
+                    chunk_id: "c1",
+                    source_org: "openFDA",
+                    title: "Amoxicillin Clavulanate Label",
+                    year: 2024,
+                    evidence_tier: 1,
+                    source_url: "",
+                    parent_section: "Pediatric Dosing",
+                    needs_freshness_review: false,
+                    text: "Pediatric patients weighing 8 to 40 kg dosing table.",
+                  },
+                ],
+                cited_chunk_ids: ["c1"],
+                retrieved_chunk_ids: ["c1"],
+                honesty_flags: [
+                  {
+                    flag_type: "uncited_dose_removed",
+                    sentence_index: 2,
+                    sentence: "",
+                    reason: "Numeric statement lacked citation.",
+                    cited_chunk_ids: [],
+                    conflicting_regions: [],
+                    conflicting_sources: [],
+                  },
+                ],
+                intent: "drug_info",
+                index_version: "pgvector-v1",
+                latency_ms: 15,
+                fallback_used: false,
+                answer_kind: "cited",
+              }),
+            });
+          }
+        }
+        return Promise.resolve({ ok: false, status: 404 });
+      })
+    );
+
+    const { container } = render(<AuthWorkspace />);
+    await waitFor(() => {
+      expect(screen.getByLabelText(/clinical question/i)).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/clinical question/i), {
+      target: { value: "Pediatric amoxicillin weight table" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^ask$/i }));
+
+    // 1. Table renders as <table> with citation pills inside <td> cells
+    const table = await waitFor(() => {
+      const el = container.querySelector("table");
+      expect(el).not.toBeNull();
+      return el as HTMLTableElement;
+    });
+    const headers = Array.from(table.querySelectorAll("th")).map((th) => th.textContent);
+    expect(headers).toEqual(["Weight", "Volume"]);
+
+    const pillButtons = table.querySelectorAll('td button[aria-label="Inspect citation c1"]');
+    expect(pillButtons.length).toBe(2);
+    expect(pillButtons[0]).toHaveTextContent("[openFDA: c1]");
+
+    // Clicking pill inside table cell opens/focuses citation in Evidence Drawer
+    fireEvent.click(pillButtons[0]);
+    await waitFor(() => {
+      expect(screen.getByText(/Pediatric patients weighing 8 to 40 kg dosing table\./i)).toBeInTheDocument();
+    });
+
+    // 2. Removed row shows the amber badge inside the table cell
+    const badge = screen.getByTestId("uncited-removed-badge");
+    expect(table.contains(badge)).toBe(true);
+    expect(badge).toHaveTextContent("[Removed: numeric statement without a cited source]");
+    expect(badge.className).toContain("bg-amber-100");
+
+    // 3. Existing clinicalUrlTransform rule: defaultUrlTransform allows http/https autolinks and blocks javascript:
+    const evilLink = screen.getByRole("link", { name: "https://evil.example" });
+    expect(evilLink).toHaveAttribute("href", "https://evil.example");
+    const wwwLink = screen.getByRole("link", { name: "www.example.com" });
+    expect(wwwLink).toHaveAttribute("href", "http://www.example.com");
+    const blockedAnchor = Array.from(container.querySelectorAll("a")).find(
+      (a) => a.textContent === "blocked"
+    );
+    expect(blockedAnchor).toBeDefined();
+    expect(blockedAnchor?.getAttribute("href") || "").toBe("");
+
+    // 4. Raw HTML is shown as plain text, not rendered into DOM elements
+    expect(screen.queryByTestId("raw-html-probe")).not.toBeInTheDocument();
+    expect(container.querySelector("script")).toBeNull();
+    expect(
+      screen.getByText(/<div data-testid="raw-html-probe">injected<\/div>/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText(/<script>window\.pwn=1<\/script>/i)).toBeInTheDocument();
+  });
 });

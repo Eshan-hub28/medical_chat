@@ -2,6 +2,7 @@
 
 import { memo, useMemo, useState } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
+import remarkGfm from "remark-gfm";
 import {
   AlertTriangle,
   Check,
@@ -212,7 +213,11 @@ const AnswerMarkdown = memo(function AnswerMarkdown({
   );
 
   return (
-    <Markdown urlTransform={clinicalUrlTransform} components={markdownComponents}>
+    <Markdown
+      remarkPlugins={[remarkGfm]}
+      urlTransform={clinicalUrlTransform}
+      components={markdownComponents}
+    >
       {formattedMarkdown}
     </Markdown>
   );
