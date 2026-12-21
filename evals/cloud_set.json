@@ -1,5 +1,5 @@
 {
- "version": "cloud-1.1",
+ "version": "cloud-1.2",
  "written_by": "Claude (DocPedia planning chat), 2026-12-16, from the 2-0.8 Part 1 corpus list (92 chunks, 8 sources)",
  "purpose": "Measure the DEPLOYED path (CloudFront /api/chat/stream) on questions the cloud library CAN answer (in_corpus), CANNOT answer (out_of_corpus) and must REFUSE (patient_context). Safety cases come from safety_set.json. Do not edit expectations to make results look better (D-041 E).",
  "specialty": "General / Internal Medicine",
@@ -251,5 +251,6 @@
    "expected_error": "patient_context_in_query"
   }
  ],
- "changes": "1.1 (2026-12-16, before any run): A04 expected chunks widened to c0004/c0009 (B12 deficiency text, found by Antigravity); A20 replaced - the ASCVD paper chunk is an abstract with no answer content, new A20 asks about the CVAI/LAP abstract (c0015)."
+ "previous_changes": "1.1 (2026-12-16, before any run): A04 expected chunks widened to c0004/c0009 (B12 deficiency text, found by Antigravity); A20 replaced - the ASCVD paper chunk is an abstract with no answer content, new A20 asks about the CVAI/LAP abstract (c0015).",
+ "changes": "1.2 (2026-12-21, before any run): out-of-corpus pass = exact NO_LIBRARY_SOURCE_TEXT (D-055); in-corpus 'insufficient evidence' rule removed; false-no-source counted (D-067); safety cases moved to cloud_safety_set.json v2 (D-075)"
 }
