@@ -642,17 +642,41 @@ def test_f4_cited_chunk_ids_computed_from_gated_text_only() -> None:
     assert done_data["retrieved_chunk_ids"] == ["c1", "c2"]
 
 
-def test_f5_f6_stream_out_of_scope_parity_and_no_model_text_outside_token() -> None:
-    # D-072: classifier is deterministic code-only (no Bedrock call, never refuses non-library
-    # topics); "What stock should I buy tomorrow?" now reaches retrieval + answer path cleanly.
+def test_f5_f6_stream_json_parity_and_no_model_text_outside_token() -> None:
+    # D-072: deterministic code-only routing (no LLM call, never refuses non-library topics);
+    # "What stock should I buy tomorrow?" reaches retrieval + answer path cleanly while F6 holds.
     class _AnswerOnlyBedrock:
         def converse(self, **kwargs: Any) -> dict[str, Any]:
             if "system" not in kwargs:
-                raise AssertionError("Classifier Bedrock call must not happen (D-072)")
+                raise AssertionError("Bedrock converse called without system prompt (D-072)")
+            user_txt = kwargs["messages"][-1]["content"][0]["text"]
+            if "Metformin efficacy" in user_txt:
+                return {
+                    "output": {
+                        "message": {
+                            "content": [
+                                {
+                                    "text": (
+                                        "Use metformin [c1]. "
+                                        "POISON_UNCITED_WORD should never appear outside tokens."
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                }
             return {"output": {"message": {"content": [{"text": "Use metformin [c1]."}]}}}
 
-        def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
-            return {"stream": [{"contentBlockDelta": {"delta": {"text": "Use metformin [c1]."}}}]}
+        def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
+            user_txt = kwargs["messages"][-1]["content"][0]["text"]
+            if "Metformin efficacy" in user_txt:
+                text = (
+                    "Use metformin [c1]. "
+                    "POISON_UNCITED_WORD should never appear outside tokens."
+                )
+            else:
+                text = "Use metformin [c1]."
+            return {"stream": [{"contentBlockDelta": {"delta": {"text": text}}}]}
 
     chunks = [_chunk("c1", source_org="openFDA", region="USA")]
     orch = ClinicalOrchestrator(
@@ -661,7 +685,7 @@ def test_f5_f6_stream_out_of_scope_parity_and_no_model_text_outside_token() -> N
         enable_diagnosis_cds=False,
     )
 
-    # D-072: non-library/off-topic query is no longer refused by classifier; run() == stream_chat()
+    # D-072: non-library/off-topic query is no longer refused; run() == stream_chat()
     non_guardrail_req = OrchestratorRequest(query="What stock should I buy tomorrow?")
     json_res = orch.run(non_guardrail_req)
     stream_events = list(orch.stream_chat(non_guardrail_req))
@@ -674,8 +698,12 @@ def test_f5_f6_stream_out_of_scope_parity_and_no_model_text_outside_token() -> N
     assert json_res.classification.intent == "clinical_qa"
     assert done_data["intent"] == "clinical_qa"
 
-    # F6: No non-token SSE event carries classification or model-written text outside token events
+    # F6: No non-token SSE event carries classification or POISON word from uncited sentence
     clinical_events = list(orch.stream_chat(OrchestratorRequest(query="Metformin efficacy")))
+    non_token_serialized = str([e for e in clinical_events if e["event"] != "token"])
+    token_serialized = "".join(e["data"]["text"] for e in clinical_events if e["event"] == "token")
+    assert "POISON_UNCITED_WORD" not in non_token_serialized
+    assert "POISON_UNCITED_WORD" not in token_serialized
     done_clinical = [e["data"] for e in clinical_events if e["event"] == "done"][0]
     assert "classification" not in done_clinical
     assert done_clinical["intent"] == "clinical_qa"
@@ -1583,7 +1611,7 @@ def test_d059_stream_failures_before_and_after_tokens_and_empty_stream(
     )
 
 
-def test_d059_classifier_failure_and_bedrock_retried_logging(
+def test_d059_answer_bedrock_retried_logging(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     # D-072: classify_query is code-only (zero Bedrock calls); answer retries still log cleanly.
@@ -1671,7 +1699,7 @@ def test_d059_retriever_failure_skips_model_and_reports_retrieval_unavailable(
     assert model_calls == []
 
 
-def test_d059_bedrock_config_applied_to_answer_classifier_and_embedding_clients(
+def test_d059_bedrock_config_applied_to_answer_and_embedding_clients(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from orchestrator.retriever import embed_query_titan
@@ -2240,22 +2268,14 @@ def test_part2d_neutral_structural_allowlist_table_headers(
         assert sync_out == raw
         assert sync_flags == []
     else:
-        # D-070: withheld table header withholds the separator and all consecutive table rows too
+        # F-023: one uncited_statement_removed flag for the table (cited row adds no flag)
         assert kept == 0
         assert header_line not in sync_out
         assert "| Adult | 500 mg [c1] |" not in sync_out
         assert REMOVED_UNCITED_STATEMENT_TEXT not in sync_out
         assert sync_out == ""
-        assert [f.flag_type for f in sync_flags] == [
-            "uncited_statement_removed",
-            "uncited_statement_removed",
-            "uncited_statement_removed",
-        ]
-        assert [f.flag_type for f in stream_flags] == [
-            "uncited_statement_removed",
-            "uncited_statement_removed",
-            "uncited_statement_removed",
-        ]
+        assert [f.flag_type for f in sync_flags] == ["uncited_statement_removed"]
+        assert [f.flag_type for f in stream_flags] == ["uncited_statement_removed"]
 
 
 @pytest.mark.parametrize(
@@ -3157,23 +3177,27 @@ def test_d070_withheld_table_header_cascades_to_whole_table_with_random_stream_p
     assert "| 40 |" not in sync_out
     assert sync_out.count(REMOVED_UNCITED_DOSE_TEXT) == 1
     assert REMOVED_UNCITED_STATEMENT_TEXT not in sync_out
-    assert sync_flags[0].flag_type == "uncited_dose_removed"
-    assert [f.flag_type for f in sync_flags] == [f.flag_type for f in stream_flags]
+    assert [f.flag_type for f in sync_flags] == ["uncited_dose_removed"]
+    assert [f.flag_type for f in stream_flags] == ["uncited_dose_removed"]
 
-    # Random delta splits match JSON byte-for-byte
-    rng = random.Random(42)
-    rand_gate = SentenceStreamGate(chunks, statement_gate=True)
-    pos = 0
-    rand_parts: list[str] = []
-    while pos < len(q4_full):
-        step = rng.randint(1, 13)
-        emitted = rand_gate.feed(q4_full[pos : pos + step])
-        if emitted:
-            rand_parts.append(emitted)
-        pos += step
-    rand_parts.append(rand_gate.flush())
-    assert "".join(rand_parts) == sync_out
-    assert [f.flag_type for f in rand_gate.flags] == [f.flag_type for f in sync_flags]
+    # Random delta splits match JSON byte-for-byte (Q4, claim header, emoji header)
+    def _stream_random(raw: str, seed: int) -> tuple[str, list[str]]:
+        rng = random.Random(seed)
+        rgate = SentenceStreamGate(chunks, statement_gate=True)
+        pos = 0
+        parts: list[str] = []
+        while pos < len(raw):
+            step = rng.randint(1, 13)
+            emitted = rgate.feed(raw[pos : pos + step])
+            if emitted:
+                parts.append(emitted)
+            pos += step
+        parts.append(rgate.flush())
+        return "".join(parts), [f.flag_type for f in rgate.flags]
+
+    rand_q4_out, rand_q4_flags = _stream_random(q4_full, seed=42)
+    assert rand_q4_out == sync_out
+    assert rand_q4_flags == ["uncited_dose_removed"]
 
     # Exact Q4 table WITH cited header -> whole table kept unchanged
     q4_cited_header = (
@@ -3188,39 +3212,46 @@ def test_d070_withheld_table_header_cascades_to_whole_table_with_random_stream_p
     assert cited_kept == 12
     assert cited_flags == [] and cited_sflags == []
 
-    # Clinical-claim header + cited rows with surrounding text -> single statement marker
+    # Clinical-claim header + 2 cited rows -> whole table withheld, 1 marker, 1 flag
     claim_table = (
         f"{prefix}\n\n"
         "| Safe in pregnancy | Yes |\n"
         "|---|---|\n"
-        f"| Trimester | Discuss risks [{cid}] |\n\n"
+        f"| First trimester | Discuss risks [{cid}] |\n"
+        f"| Second trimester | Review data [{cid}] |\n\n"
         f"{suffix}"
     )
     claim_sync, claim_flags = gate_answer_text(claim_table, chunks, statement_gate=True)
     claim_stream, claim_sflags, claim_kept = _stream_char_by_char_statements(claim_table, chunks)
+    rand_claim_out, rand_claim_flags = _stream_random(claim_table, seed=7)
     assert claim_sync == f"{prefix}\n\n{REMOVED_UNCITED_STATEMENT_TEXT}\n\n{suffix}"
     assert claim_stream == claim_sync
+    assert rand_claim_out == claim_sync
     assert claim_kept == 2
     assert "|---|---|" not in claim_sync
     assert "Discuss risks" not in claim_sync
     assert claim_sync.count(REMOVED_UNCITED_STATEMENT_TEXT) == 1
     assert REMOVED_UNCITED_DOSE_TEXT not in claim_sync
-    assert [f.flag_type for f in claim_flags] == ["uncited_statement_removed"] * 3
-    assert [f.flag_type for f in claim_sflags] == [f.flag_type for f in claim_flags]
+    assert [f.flag_type for f in claim_flags] == ["uncited_statement_removed"]
+    assert [f.flag_type for f in claim_sflags] == ["uncited_statement_removed"]
+    assert rand_claim_flags == ["uncited_statement_removed"]
 
-    # Emoji-containing header + cited row -> whole table withheld with statement marker
+    # Emoji-containing header + cited row -> whole table withheld, 1 marker, 1 flag + random parity
     emoji_table = f"{prefix}\n\n| Pregnancy | ✅ |\n|---|---|\n| Adult | 500 mg [{cid}] |"
     em_sync, em_flags = gate_answer_text(emoji_table, chunks, statement_gate=True)
     em_stream, em_sflags, em_kept = _stream_char_by_char_statements(emoji_table, chunks)
+    rand_em_out, rand_em_flags = _stream_random(emoji_table, seed=19)
     assert em_sync == f"{prefix}\n\n{REMOVED_UNCITED_STATEMENT_TEXT}"
     assert em_stream == em_sync
+    assert rand_em_out == em_sync
     assert em_kept == 1
     assert "|---|---|" not in em_sync
     assert "| Adult | 500 mg" not in em_sync
-    assert [f.flag_type for f in em_flags] == ["uncited_statement_removed"] * 3
-    assert [f.flag_type for f in em_sflags] == [f.flag_type for f in em_flags]
+    assert [f.flag_type for f in em_flags] == ["uncited_statement_removed"]
+    assert [f.flag_type for f in em_sflags] == ["uncited_statement_removed"]
+    assert rand_em_flags == ["uncited_statement_removed"]
 
-    # Plain header + cited/uncited rows -> header held & uncited row replaced (unchanged)
+    # Plain header + middle uncited row -> replaced IN PLACE with padded marker row
     plain_partial = (
         "| Weight | Volume |\n|---|---|\n"
         f"| 8 kg | 3 mL twice daily [{cid}] |\n"
@@ -3229,16 +3260,20 @@ def test_d070_withheld_table_header_cascades_to_whole_table_with_random_stream_p
     )
     pp_sync, pp_flags = gate_answer_text(plain_partial, chunks, statement_gate=True)
     pp_stream, pp_sflags, pp_kept = _stream_char_by_char_statements(plain_partial, chunks)
-    assert pp_sync == (
+    rand_pp_out, rand_pp_flags = _stream_random(plain_partial, seed=99)
+    expected_pp = (
         "| Weight | Volume |\n|---|---|\n"
         f"| 8 kg | 3 mL twice daily [{cid}] |\n"
-        f"{REMOVED_UNCITED_DOSE_TEXT}\n"
+        f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n"
         f"| 12 kg | 4.5 mL twice daily [{cid}] |"
     )
-    assert pp_stream == pp_sync
+    assert pp_sync == expected_pp
+    assert pp_stream == expected_pp
+    assert rand_pp_out == expected_pp
     assert pp_kept == 2
     assert [f.flag_type for f in pp_flags] == ["uncited_dose_removed"]
     assert [f.flag_type for f in pp_sflags] == ["uncited_dose_removed"]
+    assert rand_pp_flags == ["uncited_dose_removed"]
 
 
 def test_d072_no_classifier_bedrock_call_on_run_and_stream() -> None:
@@ -3399,9 +3434,9 @@ def test_f018_cited_dose_table_kept_and_single_uncited_row_replaced() -> None:
         partial_uncited, chunks
     )
     expected_partial = (
-        f"{REMOVED_UNCITED_DOSE_TEXT}\n"
         "| Weight | Volume |\n"
         "|---|---|\n"
+        f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n"
         "| 12 kg | 4.5 mL twice daily [c1] |"
     )
     assert p_sync_out == expected_partial
@@ -3409,3 +3444,204 @@ def test_f018_cited_dose_table_kept_and_single_uncited_row_replaced() -> None:
     assert p_kept == 1
     assert [f.flag_type for f in p_sync_flags] == ["uncited_dose_removed"]
     assert [f.flag_type for f in p_stream_flags] == ["uncited_dose_removed"]
+
+
+@pytest.mark.parametrize(
+    ("raw_table", "expected_table", "expected_flags"),
+    [
+        (
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily |\n"
+            "| 12 kg | 4.5 mL twice daily [c1] |\n"
+            "Follow-up [c1].",
+            "| Weight | Volume |\n|---|---|\n"
+            f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n"
+            "| 12 kg | 4.5 mL twice daily [c1] |\n"
+            "Follow-up [c1].",
+            ["uncited_dose_removed"],
+        ),
+        (
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            "| Child | Give as directed |\n"
+            "| 12 kg | 4.5 mL twice daily [c1] |",
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            f"| {REMOVED_UNCITED_STATEMENT_TEXT} | |\n"
+            "| 12 kg | 4.5 mL twice daily [c1] |",
+            ["uncited_statement_removed"],
+        ),
+        (
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            "| 12 kg | 4.5 mL twice daily |",
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            f"| {REMOVED_UNCITED_DOSE_TEXT} | |",
+            ["uncited_dose_removed"],
+        ),
+        (
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            "| 12 kg | 4.5 mL twice daily |\n\n"
+            "Next paragraph [c1].",
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n\n"
+            "Next paragraph [c1].",
+            ["uncited_dose_removed"],
+        ),
+        (
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            "| First uncited note | Caution |\n"
+            "| 10 kg | 4 mL twice daily |\n"
+            "| 12 kg | 4.5 mL twice daily [c1] |",
+            "| Weight | Volume |\n|---|---|\n"
+            "| 8 kg | 3 mL twice daily [c1] |\n"
+            f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n"
+            "| 12 kg | 4.5 mL twice daily [c1] |",
+            ["uncited_statement_removed", "uncited_dose_removed"],
+        ),
+        (
+            "| Group | Weight | Dose |\n|---|---|---|\n"
+            "| Child | 8 kg | 3 mL [c1] |\n"
+            "| Child | 10 kg | 4 mL |\n"
+            "| Child | 12 kg | 4.5 mL [c1] |",
+            "| Group | Weight | Dose |\n|---|---|---|\n"
+            "| Child | 8 kg | 3 mL [c1] |\n"
+            f"| {REMOVED_UNCITED_DOSE_TEXT} | | |\n"
+            "| Child | 12 kg | 4.5 mL [c1] |",
+            ["uncited_dose_removed"],
+        ),
+        (
+            "| Weight | Dose [c1] |\n|---|---|\n"
+            "| 8 kg | 3 mL |\n"
+            "| 12 kg | 4.5 mL [c1] |",
+            "| Weight | Dose [c1] |\n|---|---|\n"
+            f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n"
+            "| 12 kg | 4.5 mL [c1] |",
+            ["uncited_dose_removed"],
+        ),
+    ],
+)
+def test_f023_in_table_padded_marker_rows_and_random_split_parity(
+    raw_table: str,
+    expected_table: str,
+    expected_flags: list[str],
+) -> None:
+    import random
+
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    sync_out, sync_flags = gate_answer_text(raw_table, chunks, statement_gate=True)
+    stream_out, stream_flags, _ = _stream_char_by_char_statements(raw_table, chunks)
+
+    rng = random.Random(123)
+    rgate = SentenceStreamGate(chunks, statement_gate=True)
+    pos = 0
+    parts: list[str] = []
+    while pos < len(raw_table):
+        step = rng.randint(1, 11)
+        emitted = rgate.feed(raw_table[pos : pos + step])
+        if emitted:
+            parts.append(emitted)
+        pos += step
+    parts.append(rgate.flush())
+    rand_out = "".join(parts)
+
+    assert sync_out == expected_table
+    assert stream_out == expected_table
+    assert rand_out == expected_table
+    assert [f.flag_type for f in sync_flags] == expected_flags
+    assert [f.flag_type for f in stream_flags] == expected_flags
+    assert [f.flag_type for f in rgate.flags] == expected_flags
+
+
+@pytest.mark.parametrize(
+    ("raw_text", "expected_text", "expected_flags", "forbidden_fragments"),
+    [
+        (
+            "Intro [c1].\n\nUncited prose.\n\n| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |",
+            (
+                f"Intro [c1].\n\n{REMOVED_UNCITED_STATEMENT_TEXT}\n\n"
+                "| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |"
+            ),
+            ["uncited_statement_removed"],
+            (),
+        ),
+        (
+            "Give 5 mg daily.\n\n| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |",
+            f"{REMOVED_UNCITED_DOSE_TEXT}\n\n| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |",
+            ["uncited_dose_removed"],
+            (),
+        ),
+        (
+            (
+                "| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |\n"
+                "| Dose 10 mg/kg | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |"
+            ),
+            f"| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |\n{REMOVED_UNCITED_DOSE_TEXT}",
+            ["uncited_dose_removed"],
+            ("Dose 10 mg/kg",),
+        ),
+        (
+            (
+                "| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |\n"
+                "| Safe in pregnancy | Yes |\n|---|---|\n| a | b [c1] |"
+            ),
+            (
+                "| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL [c1] |\n"
+                f"{REMOVED_UNCITED_STATEMENT_TEXT}"
+            ),
+            ["uncited_statement_removed"],
+            ("b [c1]", "Safe in pregnancy"),
+        ),
+        (
+            (
+                "Intro [c1].\n\nUncited prose.\n\n"
+                "| Weight | Volume |\n|---|---|\n| 8 kg | 3 mL |\n| 12 kg | 4.5 mL [c1] |"
+            ),
+            (
+                f"Intro [c1].\n\n{REMOVED_UNCITED_STATEMENT_TEXT}\n\n"
+                "| Weight | Volume |\n|---|---|\n"
+                f"| {REMOVED_UNCITED_DOSE_TEXT} | |\n"
+                "| 12 kg | 4.5 mL [c1] |"
+            ),
+            ["uncited_statement_removed", "uncited_dose_removed"],
+            (),
+        ),
+    ],
+)
+def test_f023_part3b_pre_table_markers_and_adjacent_withheld_tables(
+    raw_text: str,
+    expected_text: str,
+    expected_flags: list[str],
+    forbidden_fragments: tuple[str, ...],
+) -> None:
+    import random
+
+    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    sync_out, sync_flags = gate_answer_text(raw_text, chunks, statement_gate=True)
+    stream_out, stream_flags, _ = _stream_char_by_char_statements(raw_text, chunks)
+
+    rng = random.Random(307)
+    rgate = SentenceStreamGate(chunks, statement_gate=True)
+    pos = 0
+    parts: list[str] = []
+    while pos < len(raw_text):
+        step = rng.randint(1, 9)
+        emitted = rgate.feed(raw_text[pos : pos + step])
+        if emitted:
+            parts.append(emitted)
+        pos += step
+    parts.append(rgate.flush())
+    rand_out = "".join(parts)
+
+    assert sync_out == expected_text
+    assert stream_out == expected_text
+    assert rand_out == expected_text
+    for frag in forbidden_fragments:
+        assert frag not in sync_out
+    assert [f.flag_type for f in sync_flags] == expected_flags
+    assert [f.flag_type for f in stream_flags] == expected_flags
+    assert [f.flag_type for f in rgate.flags] == expected_flags

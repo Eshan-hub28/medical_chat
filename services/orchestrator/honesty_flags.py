@@ -650,6 +650,16 @@ def _is_holdable_table_header(stripped: str) -> bool:
     return all(_is_neutral_structural_text(cell) for cell in cells)
 
 
+def _table_column_count(row: str) -> int:
+    cells = row.strip().strip("|").split("|")
+    return max(1, len(cells))
+
+
+def _format_padded_marker_row(marker: str, col_count: int) -> str:
+    trailing_empty = " |" * max(0, col_count - 1)
+    return f"| {marker} |{trailing_empty}"
+
+
 def _split_sentence_boundaries_strict(text: str) -> list[str]:
     """Split text at sentence ends [.!?…。\u0964\u0965]+ (+ `[..]` groups), protecting decimals."""
     protected_dots: set[int] = set()
@@ -879,11 +889,15 @@ class SentenceStreamGate:
         self._held_structural: list[tuple[str, str]] = []
         self._held_table: list[tuple[str, str]] = []
         self._pending_table_row: tuple[str, str, int] | None = None
+        self._active_kept_table_cols: int | None = None
+        self._held_table_has_unemitted_header = False
+        self._pending_cited_header_cols: int | None = None
         self._last_withheld_pipe_header = False
         self._withheld_table_active = False
         self._run_active = False
         self._run_has_dose_removal = False
         self._run_has_sentence = False
+        self._run_table_cols: int | None = None
         self._post_run_ws: list[str] = []
 
     def _gate_piece(self, piece: str) -> tuple[str, HonestyFlag | None]:
@@ -920,13 +934,39 @@ class SentenceStreamGate:
                 if self._run_has_dose_removal
                 else REMOVED_UNCITED_STATEMENT_TEXT
             )
+            if self._run_table_cols is not None:
+                marker = _format_padded_marker_row(marker, self._run_table_cols)
             out.append(marker)
             self._has_emitted_kept = True
             self._pending_ws = list(self._post_run_ws)
         self._run_active = False
         self._run_has_dose_removal = False
         self._run_has_sentence = False
+        self._run_table_cols = None
         self._post_run_ws = []
+
+    def _end_active_kept_table(self, out: list[str]) -> None:
+        if self._active_kept_table_cols is None:
+            return
+        if self._held_table and self._held_table_has_unemitted_header:
+            self._held_table.clear()
+            self._run_table_cols = None
+        else:
+            if self._held_table and self._run_active and self._run_table_cols is not None:
+                if self._has_emitted_kept:
+                    out.append(_collapse_ws(self._pending_ws))
+                for h_text, h_sep in self._held_table:
+                    out.append(h_text)
+                    out.append(h_sep)
+                self._held_table.clear()
+                self._pending_ws.clear()
+                self._has_emitted_kept = True
+            else:
+                self._held_table.clear()
+            if self._run_active and self._run_table_cols is not None:
+                self._flush_withheld_run(out)
+        self._active_kept_table_cols = None
+        self._held_table_has_unemitted_header = False
 
     def _handle_withhold(
         self,
@@ -938,8 +978,16 @@ class SentenceStreamGate:
         from_table_row: bool,
         out: list[str],
     ) -> None:
+        if (
+            from_table_row
+            and self._active_kept_table_cols is not None
+            and self._run_active
+            and self._run_table_cols is None
+        ):
+            # Flush any pre-table prose withheld run BEFORE starting an in-table withheld run.
+            self._flush_withheld_run(out)
         self._held_structural.clear()
-        if not (is_dose and from_table_row):
+        if not (from_table_row and self._active_kept_table_cols is not None):
             self._held_table.clear()
         if sentence_idx is not None:
             self._append_statement_removed_flag(sentence_idx)
@@ -947,12 +995,17 @@ class SentenceStreamGate:
             self._run_active = True
             self._run_has_dose_removal = is_dose
             self._run_has_sentence = is_dose or not is_structural
+            self._run_table_cols = (
+                self._active_kept_table_cols if from_table_row else None
+            )
         else:
             if is_dose:
                 self._run_has_dose_removal = True
                 self._run_has_sentence = True
             elif not is_structural:
                 self._run_has_sentence = True
+            if from_table_row and self._active_kept_table_cols is not None:
+                self._run_table_cols = self._active_kept_table_cols
         self._post_run_ws = [sep_after] if sep_after else []
 
     def _resolve_pending_table(
@@ -974,6 +1027,8 @@ class SentenceStreamGate:
             self._held_table.clear()
             if _is_holdable_table_header(hdr_piece):
                 self._held_table = [(hdr_piece, hdr_sep), (next_gated, next_sep)]
+                self._active_kept_table_cols = _table_column_count(hdr_piece)
+                self._held_table_has_unemitted_header = True
             else:
                 self._handle_withhold(
                     is_dose=False,
@@ -987,7 +1042,7 @@ class SentenceStreamGate:
                     is_dose=False,
                     is_structural=True,
                     sep_after=next_sep,
-                    sentence_idx=next_idx,
+                    sentence_idx=None,
                     from_table_row=False,
                     out=out,
                 )
@@ -1022,6 +1077,16 @@ class SentenceStreamGate:
             return ""
         out: list[str] = []
 
+        if self._pending_cited_header_cols is not None:
+            cited_hdr_cols = self._pending_cited_header_cols
+            self._pending_cited_header_cols = None
+            if kind == "TABLE_SEPARATOR":
+                self._held_structural.clear()
+                self._held_table = [(gated, sep_after)]
+                self._active_kept_table_cols = cited_hdr_cols
+                self._held_table_has_unemitted_header = False
+                return "".join(out)
+
         if self._last_withheld_pipe_header:
             self._last_withheld_pipe_header = False
             if kind == "TABLE_SEPARATOR":
@@ -1029,7 +1094,7 @@ class SentenceStreamGate:
                     is_dose=False,
                     is_structural=True,
                     sep_after=sep_after,
-                    sentence_idx=piece_idx,
+                    sentence_idx=None,
                     from_table_row=True,
                     out=out,
                 )
@@ -1053,20 +1118,54 @@ class SentenceStreamGate:
                         from_table_row=True,
                         out=out,
                     )
-                else:
+                elif kind in ("KEEP_CITED", "KEEP_SYSTEM"):
+                    # Row carried a valid citation; record no per-row uncited flag.
                     self._handle_withhold(
                         is_dose=False,
                         is_structural=False,
                         sep_after=sep_after,
-                        sentence_idx=piece_idx,
+                        sentence_idx=None,
+                        from_table_row=True,
+                        out=out,
+                    )
+                else:
+                    stripped_piece = gated.strip()
+                    emit_flag = (
+                        dose_flag is None
+                        and stripped_piece not in _REMOVED_MARKER_TEXTS
+                    )
+                    self._handle_withhold(
+                        is_dose=False,
+                        is_structural=False,
+                        sep_after=sep_after,
+                        sentence_idx=piece_idx if emit_flag else None,
                         from_table_row=True,
                         out=out,
                     )
                 return "".join(out)
             self._withheld_table_active = False
 
-        if self._held_table and kind == "TABLE_CANDIDATE":
-            # Inside an active held table, an uncited `|` row without numbers is an uncited row.
+        if self._active_kept_table_cols is not None and kind == "TABLE_SEPARATOR":
+            # D-070/F-023 fail closed: a second separator inside a kept table starts a new
+            # withheld-header table; flush any prior non-table part or keep Table 1 clean.
+            self._run_table_cols = None
+            self._end_active_kept_table(out)
+            self._handle_withhold(
+                is_dose=False,
+                is_structural=True,
+                sep_after=sep_after,
+                sentence_idx=None,
+                from_table_row=True,
+                out=out,
+            )
+            self._withheld_table_active = True
+            return "".join(out)
+
+        if self._active_kept_table_cols is not None and not raw_piece.lstrip().startswith("|"):
+            self._end_active_kept_table(out)
+
+        if self._active_kept_table_cols is not None and kind == "TABLE_CANDIDATE":
+            # Inside an active kept-header table, an uncited `|` row without numbers is withheld.
             kind = "WITHHOLD_STATEMENT"
 
         if kind == "BLANK":
@@ -1106,17 +1205,23 @@ class SentenceStreamGate:
                     self._pending_ws = [sys_sep] if sys_sep else []
                     self._has_emitted_kept = True
                 self._held_pre_cited_system.clear()
+            if self._held_table and gated.lstrip().startswith("|"):
+                if self._run_active and self._run_table_cols is None:
+                    self._flush_withheld_run(out)
+                if self._has_emitted_kept:
+                    out.append(_collapse_ws(self._pending_ws))
+                for h_text, h_sep in self._held_table:
+                    out.append(h_text)
+                    out.append(h_sep)
+                self._held_table.clear()
+                self._held_table_has_unemitted_header = False
+                self._pending_ws.clear()
+                self._has_emitted_kept = True
             self._flush_withheld_run(out)
             if self._held_table:
-                if gated.lstrip().startswith("|"):
-                    if self._has_emitted_kept:
-                        out.append(_collapse_ws(self._pending_ws))
-                    for h_text, h_sep in self._held_table:
-                        out.append(h_text)
-                        out.append(h_sep)
-                    self._pending_ws.clear()
-                    self._has_emitted_kept = True
                 self._held_table.clear()
+                self._active_kept_table_cols = None
+                self._held_table_has_unemitted_header = False
             if self._held_structural:
                 if self._has_emitted_kept:
                     out.append(_collapse_ws(self._pending_ws))
@@ -1136,6 +1241,8 @@ class SentenceStreamGate:
                 self._pending_ws.append(sep_after)
             if kind == "KEEP_CITED":
                 self.kept_cited_count += 1
+                if self._active_kept_table_cols is None and raw_piece.lstrip().startswith("|"):
+                    self._pending_cited_header_cols = _table_column_count(gated)
             return "".join(out)
 
         if kind == "HOLD_STRUCTURAL":
@@ -1156,7 +1263,7 @@ class SentenceStreamGate:
 
         if kind == "WITHHOLD_DOSE":
             from_table = raw_piece.lstrip().startswith("|")
-            if from_table and not self._held_table:
+            if from_table and self._active_kept_table_cols is None:
                 self._last_withheld_pipe_header = True
             self._handle_withhold(
                 is_dose=True,
@@ -1171,7 +1278,7 @@ class SentenceStreamGate:
         if kind == "WITHHOLD_STATEMENT":
             stripped_piece = gated.strip()
             from_table = raw_piece.lstrip().startswith("|")
-            if from_table and not self._held_table:
+            if from_table and self._active_kept_table_cols is None:
                 self._last_withheld_pipe_header = True
             emit_flag = (
                 dose_flag is None
@@ -1281,10 +1388,13 @@ class SentenceStreamGate:
         self._at_line_start = True
 
         if self._statement_gate:
+            self._pending_cited_header_cols = None
             self._last_withheld_pipe_header = False
             self._withheld_table_active = False
             if self._pending_table_row is not None:
                 self._resolve_pending_table("EOF", "", "", self._sentence_idx, out)
+            if self._active_kept_table_cols is not None:
+                self._end_active_kept_table(out)
             self._held_pre_cited_system.clear()
             self._held_structural.clear()
             self._held_table.clear()

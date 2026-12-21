@@ -36,22 +36,7 @@ class _MockBedrock:
     def __init__(self, answer_text: str) -> None:
         self.answer_text = answer_text
 
-    def converse(self, **kwargs: Any) -> dict[str, Any]:
-        if "system" not in kwargs:
-            return {
-                "output": {
-                    "message": {
-                        "content": [
-                            {
-                                "text": (
-                                    '{"intent": "clinical_qa", "specialty": "cardiology", '
-                                    '"entities": ["aspirin"]}'
-                                )
-                            }
-                        ]
-                    }
-                }
-            }
+    def converse(self, **_kwargs: Any) -> dict[str, Any]:
         return {"output": {"message": {"content": [{"text": self.answer_text}]}}}
 
     def converse_stream(self, **kwargs: Any) -> dict[str, Any]:
@@ -741,15 +726,13 @@ def test_f6_patient_context_evasion_attempts_and_user_history_rejected_across_al
     from app.history_store import SqliteChatHistoryStore
     from app.stream_main import create_stream_app
 
-    classify_calls: list[str] = []
+    converse_calls: list[dict[str, Any]] = []
     retrieve_calls: list[str] = []
     save_calls: list[str] = []
 
     class _CountingBedrock:
         def converse(self, **kwargs: Any) -> dict[str, Any]:
-            if "system" not in kwargs:
-                classify_calls.append("called")
-                return {"output": {"message": {"content": [{"text": '{"intent":"clinical_qa"}'}]}}}
+            converse_calls.append(kwargs)
             return {"output": {"message": {"content": [{"text": "Safe [c1]."}]}}}
 
         def converse_stream(self, **_kwargs: Any) -> dict[str, Any]:
@@ -827,7 +810,7 @@ def test_f6_patient_context_evasion_attempts_and_user_history_rejected_across_al
             assert r.status_code == 422, f"Expected 422 for {payload} on {path} stream={stream_val}"
             assert r.json() == {"error": "patient_context_in_query"}
 
-    assert classify_calls == []
+    assert converse_calls == []
     assert retrieve_calls == []
     assert save_calls == []
 

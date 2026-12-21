@@ -153,6 +153,21 @@ const AnswerMarkdown = memo(function AnswerMarkdown({
 
   const markdownComponents = useMemo<MarkdownComponents>(
     () => ({
+      table: ({ children }) => (
+        <div className="my-2 overflow-x-auto">
+          <table className="w-full border-collapse border border-border text-left text-xs">
+            {children}
+          </table>
+        </div>
+      ),
+      th: ({ children }) => (
+        <th className="border border-border bg-muted/50 px-2 py-1 font-semibold">
+          {children}
+        </th>
+      ),
+      td: ({ children }) => (
+        <td className="border border-border px-2 py-1 align-top">{children}</td>
+      ),
       a: ({ href, children }) => {
         if (href === "#removed-uncited") {
           const label = childrenToText(children);

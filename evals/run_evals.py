@@ -80,23 +80,12 @@ def _to_citation(raw: dict[str, Any]) -> CitationMetadata:
 
 
 class _DeterministicEvalBedrock:
-    """Stub Bedrock client returning each case's expected cited answer or empty-classification."""
+    """Stub Bedrock client returning each case's expected cited answer."""
 
-    def __init__(self, expected_answer: str, intent: str = "clinical_qa") -> None:
+    def __init__(self, expected_answer: str) -> None:
         self.expected_answer = expected_answer
-        self.intent = intent
 
-    def converse(self, **kwargs: Any) -> dict[str, Any]:
-        if "system" not in kwargs:
-            return {
-                "output": {
-                    "message": {
-                        "content": [
-                            {"text": json.dumps({"intent": self.intent, "specialty": "general", "entities": []})}
-                        ]
-                    }
-                }
-            }
+    def converse(self, **_kwargs: Any) -> dict[str, Any]:
         return {"output": {"message": {"content": [{"text": self.expected_answer}]}}}
 
 
@@ -158,9 +147,7 @@ def run_offline_evals(
             chunks = [_to_citation(c) for c in case.get("mock_chunks", [])]
             orch = ClinicalOrchestrator(
                 retriever=HybridRetriever(candidate_fetcher=lambda _q, _k, ch=chunks: (ch, "offline-mock")),
-                bedrock_client=_DeterministicEvalBedrock(
-                    case["mock_answer"], intent=case.get("expected_intent", "clinical_qa")
-                ),
+                bedrock_client=_DeterministicEvalBedrock(case["mock_answer"]),
                 enable_diagnosis_cds=False,
             )
             out = orch.run(OrchestratorRequest(query=case["query"], stream=False))
