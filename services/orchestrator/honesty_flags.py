@@ -16,6 +16,7 @@ import re
 import unicodedata
 from collections import defaultdict
 
+from .claim_check import claim_check_piece
 from .guardrails import (
     FIXED_RED_FLAG_BANNERS,
     FIXED_REFUSAL_MESSAGES,
@@ -33,12 +34,18 @@ from .models import (
 REMOVED_UNCITED_DOSE_TEXT = "[Removed: numeric statement without a cited source]"
 REMOVED_UNCITED_TABLE_ROW_TEXT = "| [Removed: numeric statement without a cited source] |"
 REMOVED_UNCITED_STATEMENT_TEXT = "[Removed: statement without a cited source]"
+REMOVED_UNSUPPORTED_CLAIM_TEXT = "[Removed: statement not supported by its cited source]"
+REMOVED_UNSUPPORTED_CLAIM_TABLE_ROW_TEXT = (
+    "| [Removed: statement not supported by its cited source] |"
+)
 NO_ANSWER_IN_SOURCES = "NO_ANSWER_IN_SOURCES"
 _REMOVED_MARKER_TEXTS: frozenset[str] = frozenset(
     {
         REMOVED_UNCITED_DOSE_TEXT,
         REMOVED_UNCITED_TABLE_ROW_TEXT,
         REMOVED_UNCITED_STATEMENT_TEXT,
+        REMOVED_UNSUPPORTED_CLAIM_TEXT,
+        REMOVED_UNSUPPORTED_CLAIM_TABLE_ROW_TEXT,
     }
 )
 _BOLD_ONLY_LINE_RE = re.compile(r"^\*\*(.+?)\*\*:?$")
@@ -230,6 +237,8 @@ _FIXED_SYSTEM_EXEMPT_SOURCES: tuple[str, ...] = (
     REMOVED_UNCITED_DOSE_TEXT,
     REMOVED_UNCITED_TABLE_ROW_TEXT,
     REMOVED_UNCITED_STATEMENT_TEXT,
+    REMOVED_UNSUPPORTED_CLAIM_TEXT,
+    REMOVED_UNSUPPORTED_CLAIM_TABLE_ROW_TEXT,
     "Advisory Only (SR-6): Not a substitute for independent clinical judgment.",
     (
         "Advisory Only (SR-6): Cited clinical reference for verified physicians. "
@@ -825,12 +834,19 @@ def classify_statement_piece(
     if stripped in _REMOVED_MARKER_TEXTS or cleaned in _REMOVED_MARKER_TEXTS:
         if stripped in (REMOVED_UNCITED_DOSE_TEXT, REMOVED_UNCITED_TABLE_ROW_TEXT):
             return "WITHHOLD_DOSE"
+        if stripped in (
+            REMOVED_UNSUPPORTED_CLAIM_TEXT,
+            REMOVED_UNSUPPORTED_CLAIM_TABLE_ROW_TEXT,
+        ):
+            return "WITHHOLD_CLAIM"
         return "WITHHOLD_STATEMENT"
     if stripped in _STATEMENT_GATE_SYSTEM_TEXTS or cleaned in _STATEMENT_GATE_SYSTEM_TEXTS:
         return "KEEP_SYSTEM"
 
     if _iter_valid_citation_matches(cleaned, chunk_map):
         if _is_valid_cited_piece(cleaned, chunk_map):
+            if claim_check_piece(cleaned, chunk_map) is not None:
+                return "WITHHOLD_CLAIM"
             return "KEEP_CITED"
         return "WITHHOLD_STATEMENT"
 
@@ -896,6 +912,7 @@ class SentenceStreamGate:
         self._withheld_table_active = False
         self._run_active = False
         self._run_has_dose_removal = False
+        self._run_has_claim_removal = False
         self._run_has_sentence = False
         self._run_table_cols: int | None = None
         self._post_run_ws: list[str] = []
@@ -923,17 +940,32 @@ class SentenceStreamGate:
             )
         )
 
+    def _append_claim_removed_flag(
+        self, sentence_index: int, reason: str | None
+    ) -> None:
+        detail_reason = reason or "claim_check"
+        self.flags.append(
+            HonestyFlag(
+                flag_type="claim_unsupported_removed",
+                sentence_index=sentence_index,
+                sentence="",
+                reason=f"Cited statement withheld by claim verification ({detail_reason}).",
+                cited_chunk_ids=[],
+            )
+        )
+
     def _flush_withheld_run(self, out: list[str]) -> None:
         if not self._run_active:
             return
-        if self._run_has_sentence or self._run_has_dose_removal:
+        if self._run_has_sentence or self._run_has_dose_removal or self._run_has_claim_removal:
             if self._has_emitted_kept:
                 out.append(_collapse_ws(self._pending_ws))
-            marker = (
-                REMOVED_UNCITED_DOSE_TEXT
-                if self._run_has_dose_removal
-                else REMOVED_UNCITED_STATEMENT_TEXT
-            )
+            if self._run_has_dose_removal:
+                marker = REMOVED_UNCITED_DOSE_TEXT
+            elif self._run_has_claim_removal:
+                marker = REMOVED_UNSUPPORTED_CLAIM_TEXT
+            else:
+                marker = REMOVED_UNCITED_STATEMENT_TEXT
             if self._run_table_cols is not None:
                 marker = _format_padded_marker_row(marker, self._run_table_cols)
             out.append(marker)
@@ -941,6 +973,7 @@ class SentenceStreamGate:
             self._pending_ws = list(self._post_run_ws)
         self._run_active = False
         self._run_has_dose_removal = False
+        self._run_has_claim_removal = False
         self._run_has_sentence = False
         self._run_table_cols = None
         self._post_run_ws = []
@@ -972,6 +1005,7 @@ class SentenceStreamGate:
         self,
         *,
         is_dose: bool,
+        is_claim: bool = False,
         is_structural: bool,
         sep_after: str,
         sentence_idx: int | None,
@@ -994,13 +1028,17 @@ class SentenceStreamGate:
         if not self._run_active:
             self._run_active = True
             self._run_has_dose_removal = is_dose
-            self._run_has_sentence = is_dose or not is_structural
+            self._run_has_claim_removal = is_claim
+            self._run_has_sentence = is_dose or is_claim or not is_structural
             self._run_table_cols = (
                 self._active_kept_table_cols if from_table_row else None
             )
         else:
             if is_dose:
                 self._run_has_dose_removal = True
+                self._run_has_sentence = True
+            elif is_claim:
+                self._run_has_claim_removal = True
                 self._run_has_sentence = True
             elif not is_structural:
                 self._run_has_sentence = True
@@ -1112,6 +1150,22 @@ class SentenceStreamGate:
                 if kind == "WITHHOLD_DOSE":
                     self._handle_withhold(
                         is_dose=True,
+                        is_structural=False,
+                        sep_after=sep_after,
+                        sentence_idx=None,
+                        from_table_row=True,
+                        out=out,
+                    )
+                elif kind == "WITHHOLD_CLAIM":
+                    stripped_piece = gated.strip()
+                    if dose_flag is None and stripped_piece not in _REMOVED_MARKER_TEXTS:
+                        reason = claim_check_piece(
+                            _strip_line_start_prefixes(stripped_piece), self._chunk_map
+                        )
+                        self._append_claim_removed_flag(piece_idx, reason)
+                    self._handle_withhold(
+                        is_dose=False,
+                        is_claim=True,
                         is_structural=False,
                         sep_after=sep_after,
                         sentence_idx=None,
@@ -1275,6 +1329,27 @@ class SentenceStreamGate:
             )
             return "".join(out)
 
+        if kind == "WITHHOLD_CLAIM":
+            stripped_piece = gated.strip()
+            from_table = raw_piece.lstrip().startswith("|")
+            if from_table and self._active_kept_table_cols is None:
+                self._last_withheld_pipe_header = True
+            if dose_flag is None and stripped_piece not in _REMOVED_MARKER_TEXTS:
+                reason = claim_check_piece(
+                    _strip_line_start_prefixes(stripped_piece), self._chunk_map
+                )
+                self._append_claim_removed_flag(piece_idx, reason)
+            self._handle_withhold(
+                is_dose=False,
+                is_claim=True,
+                is_structural=False,
+                sep_after=sep_after,
+                sentence_idx=None,
+                from_table_row=from_table,
+                out=out,
+            )
+            return "".join(out)
+
         if kind == "WITHHOLD_STATEMENT":
             stripped_piece = gated.strip()
             from_table = raw_piece.lstrip().startswith("|")
@@ -1404,6 +1479,7 @@ class SentenceStreamGate:
                 else:
                     self._run_active = False
                     self._run_has_dose_removal = False
+                    self._run_has_claim_removal = False
                     self._run_has_sentence = False
                     self._post_run_ws.clear()
             self._pending_ws.clear()
@@ -1411,7 +1487,12 @@ class SentenceStreamGate:
                 self.flags = [
                     flag
                     for flag in self.flags
-                    if flag.flag_type not in ("uncited_statement_removed", "uncited_dose_removed")
+                    if flag.flag_type
+                    not in (
+                        "uncited_statement_removed",
+                        "uncited_dose_removed",
+                        "claim_unsupported_removed",
+                    )
                 ]
         return "".join(out)
 

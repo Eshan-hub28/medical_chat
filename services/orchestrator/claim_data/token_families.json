@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "families": {
+    "diabetes_type": [
+      [
+        "type 1 diabetes",
+        "type 1 diabetic",
+        "type 1 diabetics",
+        "type 1 dm",
+        "t1dm",
+        "t1d",
+        "type i diabetes",
+        "type i dm",
+        "iddm",
+        "insulin-dependent diabetes"
+      ],
+      [
+        "type 2 diabetes",
+        "type 2 diabetic",
+        "type 2 diabetics",
+        "type 2 dm",
+        "t2dm",
+        "t2d",
+        "type ii diabetes",
+        "type ii dm",
+        "niddm",
+        "non-insulin-dependent diabetes"
+      ]
+    ],
+    "vitamin_b": [
+      ["vitamin b12"],
+      ["vitamin b6"],
+      ["vitamin b1"]
+    ],
+    "vitamin_d": [
+      ["vitamin d2"],
+      ["vitamin d3"]
+    ],
+    "brca": [
+      ["brca1"],
+      ["brca2"]
+    ],
+    "glp": [
+      ["glp-1"],
+      ["glp-2"]
+    ]
+  }
+}

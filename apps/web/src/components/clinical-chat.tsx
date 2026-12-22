@@ -106,6 +106,7 @@ const REMOVED_LABELS = new Set([
   "[Removed: numeric statement without a cited source]",
   "[Removed: dose statement without a cited source]",
   "[Removed: statement without a cited source]",
+  "[Removed: statement not supported by its cited source]",
 ]);
 
 function childrenToText(children: React.ReactNode): string {
@@ -119,7 +120,7 @@ function childrenToText(children: React.ReactNode): string {
 }
 
 const REMOVED_NOTICE_PATTERN =
-  /(\[Removed: (?:(?:numeric|dose) )?statement without a cited source\])(?!\()/g;
+  /(\[Removed: (?:(?:numeric|dose) )?statement (?:without a|not supported by its) cited source\])(?!\()/g;
 
 function clinicalUrlTransform(url: string): string {
   return url.startsWith("#cite-") || url === "#removed-uncited"
@@ -249,6 +250,8 @@ function honestyBadgeLabel(flagType: HonestyFlagType): string {
       return "Uncited numbers removed";
     case "uncited_statement_removed":
       return "Uncited statements removed";
+    case "claim_unsupported_removed":
+      return "Unsupported statements removed";
   }
 }
 

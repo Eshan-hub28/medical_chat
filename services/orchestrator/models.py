@@ -73,6 +73,7 @@ class HonestyFlag(BaseModel):
         "guideline_origin_mismatch",
         "uncited_dose_removed",
         "uncited_statement_removed",
+        "claim_unsupported_removed",
     ]
     sentence_index: int | None = None
     sentence: str

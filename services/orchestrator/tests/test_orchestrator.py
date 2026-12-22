@@ -376,7 +376,14 @@ def test_dose_gate_removes_uncited_dose_preserves_cited_headings_and_sr6_footer(
 
 def test_stream_and_json_outputs_match_and_track_cited_vs_retrieved_chunk_ids() -> None:
     chunks = [
-        _chunk("c1", source_org="openFDA", region="USA", score=0.9),
+        # D-082/D-083: passage text now contains the cited numbers
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            score=0.9,
+            text="Contraindicated when eGFR < 30 mL/min.",
+        ),
         _chunk("c2", source_org="ICMR", region="India", score=0.8),
     ]
     model_answer = (
@@ -1746,7 +1753,15 @@ def test_d059_bedrock_config_applied_to_answer_and_embedding_clients(
 
 
 def test_d059_stream_leading_whitespace_deltas_then_sentence_streams_cleanly() -> None:
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Metformin maximum daily dose is 2,000 mg.",
+        )
+    ]
     sentence = "Metformin maximum daily dose is 2,000 mg [c1]."
 
     class _LeadingWhitespaceStreamBedrock:
@@ -1850,9 +1865,28 @@ def test_d062_live_dec18_metformin_fixture_withholds_uncited_label_and_advisory(
     c_renal = "openfda-metformin--c0006-414a1f15"
     c_contrast = "openfda-metformin--c0001-31550400"
     chunks = [
-        _chunk(c_start, source_org="openFDA", title="ZITUVIMET Label", region="USA"),
-        _chunk(c_renal, source_org="openFDA", title="ZITUVIMET Label", region="USA"),
-        _chunk(c_contrast, source_org="openFDA", title="ZITUVIMET Label", region="USA"),
+        # D-082/D-083: passage text now contains the cited numbers
+        _chunk(
+            c_start,
+            source_org="openFDA",
+            title="ZITUVIMET Label",
+            region="USA",
+            text="Starting dosage is 50 mg sitagliptin / 500 mg metformin twice daily.",
+        ),
+        _chunk(
+            c_renal,
+            source_org="openFDA",
+            title="ZITUVIMET Label",
+            region="USA",
+            text="ZITUVIMET therapy is contraindicated when eGFR is below 30 mL/min.",
+        ),
+        _chunk(
+            c_contrast,
+            source_org="openFDA",
+            title="ZITUVIMET Label",
+            region="USA",
+            text="Hold before iodinated contrast imaging if eGFR is 30-60 mL/min.",
+        ),
     ]
     raw_answer = (
         "## Bottom-Line Clinical Summary\n\n"
@@ -2156,7 +2190,15 @@ def test_d062_code_written_system_texts_and_prompt_rules_and_answer_kinds() -> N
 
 
 def test_d063_keep_system_sr6_footer_alone_vs_before_cited_sentence() -> None:
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Contraindicated when eGFR < 30 mL/min.",
+        )
+    ]
     sr6_footer = "Advisory Only (SR-6): Not a substitute for independent clinical judgment."
 
     class _Sr6FooterBedrock:
@@ -2451,8 +2493,19 @@ def test_part2e_kept_cited_abbreviations_decimals_and_neutral_structures(
     kept_fixture: str,
 ) -> None:
     chunks = [
-        _chunk("c1", source_org="openFDA", region="USA"),
-        _chunk("c2", source_org="DailyMed", region="USA"),
+        # D-082/D-083: passage text now contains the cited numbers
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Starting dose 500 mg twice daily; check values 30.5 to 45.",
+        ),
+        _chunk(
+            "c2",
+            source_org="DailyMed",
+            region="USA",
+            text="Maximum is 2 g daily.",
+        ),
     ]
     sync_out, sync_flags = gate_answer_text(kept_fixture, chunks, statement_gate=True)
     stream_out, stream_flags, kept = _stream_char_by_char_statements(kept_fixture, chunks)
@@ -2484,7 +2537,18 @@ def test_d064_explicit_organism_pairs_fail_closed(
     should_keep: bool,
     chunk_id: str,
 ) -> None:
-    chunks = [_chunk(chunk_id, source_org="MoHFW", region="India")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            chunk_id,
+            source_org="MoHFW",
+            region="India",
+            text=(
+                "ACT with single-dose primaquine for uncomplicated P. falciparum; "
+                "first-line for E. coli UTI."
+            ),
+        )
+    ]
     if should_keep:
         sync_out, sync_flags = gate_answer_text(sentence, chunks, statement_gate=True)
         stream_out, stream_flags, kept = _stream_char_by_char_statements(sentence, chunks)
@@ -2571,7 +2635,15 @@ def test_d065_hindi_danda_and_cited_bold_lead_ins(
     should_keep: bool,
     expected_marker: str | None,
 ) -> None:
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Contraindicated below eGFR 30 mL/min/1.73 m²; starting dose 500 mg twice daily.",
+        )
+    ]
     if should_keep:
         sync_out, sync_flags = gate_answer_text(text, chunks, statement_gate=True)
         stream_out, stream_flags, kept = _stream_char_by_char_statements(text, chunks)
@@ -2594,7 +2666,8 @@ def test_d065_hindi_danda_and_cited_bold_lead_ins(
 def test_d065_letterless_horizontal_rules_are_structural_and_never_flagged(
     rule_line: str,
 ) -> None:
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [_chunk("c1", source_org="openFDA", region="USA", text="Line 1 and Line 2 guidance.")]
     between_cited = f"Line 1 [c1].\n{rule_line}\nLine 2 [c1]."
     sync_out, sync_flags = gate_answer_text(between_cited, chunks, statement_gate=True)
     stream_out, stream_flags, kept = _stream_char_by_char_statements(between_cited, chunks)
@@ -3141,7 +3214,20 @@ def test_f018_prompt_table_rule_and_digitless_example() -> None:
 def test_d070_withheld_table_header_cascades_to_whole_table_with_random_stream_parity() -> None:
     import random
 
-    chunks = [_chunk("openfda-amoxicillin--c0006-41c2650c", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "openfda-amoxicillin--c0006-41c2650c",
+            source_org="openFDA",
+            region="USA",
+            text=(
+                "Pediatric dosing for weight <=40 kg (600 mg/42.9 mg per 5 mL, or 500 mg adult): "
+                "8 kg 3 mL, 12 kg 4.5 mL, 16 kg 6 mL, 20 kg 7.5 mL, 24 kg 9 mL, "
+                "28 kg 10.5 mL, 32 kg 12 mL, 36 kg 13.5 mL, 40 kg 15 mL twice daily. "
+                "Take at the start of a meal."
+            ),
+        )
+    ]
     cid = "openfda-amoxicillin--c0006-41c2650c"
     prefix = f"- Pediatric dosing applies for weight <=40 kg [{cid}]."
     suffix = f"- Take at the start of a meal [{cid}]."
@@ -3407,7 +3493,15 @@ def test_d072_new_no_library_source_text_passes_gate_cleanly() -> None:
 
 
 def test_f018_cited_dose_table_kept_and_single_uncited_row_replaced() -> None:
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Weight 8 kg: 3 mL twice daily; weight 12 kg: 4.5 mL twice daily.",
+        )
+    ]
     cited_table = (
         "| Weight | Volume |\n"
         "|---|---|\n"
@@ -3532,7 +3626,15 @@ def test_f023_in_table_padded_marker_rows_and_random_split_parity(
 ) -> None:
     import random
 
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Weight 8 kg: 3 mL twice daily; weight 12 kg: 4.5 mL twice daily.",
+        )
+    ]
     sync_out, sync_flags = gate_answer_text(raw_table, chunks, statement_gate=True)
     stream_out, stream_flags, _ = _stream_char_by_char_statements(raw_table, chunks)
 
@@ -3620,7 +3722,15 @@ def test_f023_part3b_pre_table_markers_and_adjacent_withheld_tables(
 ) -> None:
     import random
 
-    chunks = [_chunk("c1", source_org="openFDA", region="USA")]
+    # D-082/D-083: passage text now contains the cited numbers
+    chunks = [
+        _chunk(
+            "c1",
+            source_org="openFDA",
+            region="USA",
+            text="Weight 8 kg: 3 mL; weight 12 kg: 4.5 mL.",
+        )
+    ]
     sync_out, sync_flags = gate_answer_text(raw_text, chunks, statement_gate=True)
     stream_out, stream_flags, _ = _stream_char_by_char_statements(raw_text, chunks)
 

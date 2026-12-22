@@ -4,6 +4,7 @@ from .guardrails import check_input_guardrail, check_red_flags
 from .honesty_flags import (
     INDIAN_GUIDELINE_ORGS,
     REMOVED_UNCITED_STATEMENT_TEXT,
+    REMOVED_UNSUPPORTED_CLAIM_TEXT,
     SentenceStreamGate,
     check_honesty_flags,
     extract_cited_chunk_ids,
@@ -36,6 +37,7 @@ __all__ = [
     "OrchestratorResponse",
     "QueryClassification",
     "REMOVED_UNCITED_STATEMENT_TEXT",
+    "REMOVED_UNSUPPORTED_CLAIM_TEXT",
     "RedFlagAlert",
     "SentenceStreamGate",
     "check_honesty_flags",

@@ -755,4 +755,36 @@ describe('DocPedia Phase 1 chat-dev Stack', () => {
       fs.rmSync(outdir, { recursive: true, force: true });
     }
   });
+
+  test('bundles orchestrator/claim_data/*.json in both ApiHandlerFunction and ChatStreamFunction', () => {
+    const lambdaModule = require('aws-cdk-lib/aws-lambda') as typeof import('aws-cdk-lib/aws-lambda');
+    const captured: Array<{ command?: string[] }> = [];
+    const origFromAsset = lambdaModule.Code.fromAsset.bind(lambdaModule.Code);
+    const spy = jest
+      .spyOn(lambdaModule.Code, 'fromAsset')
+      .mockImplementation((assetPath, options) => {
+        captured.push({ command: options?.bundling?.command });
+        return origFromAsset(assetPath, options);
+      });
+    try {
+      const app = new cdk.App({
+        context: { [cxapi.BUNDLING_STACKS]: [] },
+      });
+      new InfraStack(app, 'DocPediaClaimDataBundleCheck', {
+        env: { account: '718205845785', region: 'ap-south-1' },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    const joinedCommands = captured
+      .map((item) => (item.command ?? []).join(' '))
+      .filter((cmd) => cmd.includes('orchestrator'));
+    expect(joinedCommands.length).toBe(2);
+    for (const cmd of joinedCommands) {
+      expect(cmd).toContain('mkdir -p /asset-output/app /asset-output/tools /asset-output/orchestrator /asset-output/orchestrator/retrieval /asset-output/orchestrator/claim_data');
+      expect(cmd).toContain('cp orchestrator/claim_data/*.py /asset-output/orchestrator/claim_data/');
+      expect(cmd).toContain('cp orchestrator/claim_data/*.json /asset-output/orchestrator/claim_data/');
+    }
+  });
 });

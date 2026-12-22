@@ -115,7 +115,8 @@ def _chunk(cid: str = "c1") -> CitationMetadata:
         commercial_use=True,
         needs_freshness_review=False,
         is_expired=False,
-        text="SECRET_PASSAGE_TEXT_NEVER_STORED",
+        # D-082/D-083: passage text now contains the cited numbers
+        text="SECRET_PASSAGE_TEXT_NEVER_STORED Use metformin 500 mg daily.",
         region="USA",
         score=0.9,
     )

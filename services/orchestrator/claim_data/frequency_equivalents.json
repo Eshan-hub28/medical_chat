@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "groups": {
+    "FREQ_1D": [
+      "once daily",
+      "once a day",
+      "od",
+      "qd",
+      "every 24 hours",
+      "q24h",
+      "24-hourly"
+    ],
+    "FREQ_2D": [
+      "twice daily",
+      "twice a day",
+      "bd",
+      "bid",
+      "every 12 hours",
+      "q12h",
+      "12-hourly",
+      "12 hourly"
+    ],
+    "FREQ_3D": [
+      "three times daily",
+      "thrice daily",
+      "tds",
+      "tid",
+      "every 8 hours",
+      "q8h",
+      "8-hourly"
+    ],
+    "FREQ_4D": [
+      "four times daily",
+      "qid",
+      "qds",
+      "every 6 hours",
+      "q6h",
+      "6-hourly"
+    ]
+  }
+}

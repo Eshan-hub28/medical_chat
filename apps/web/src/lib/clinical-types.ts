@@ -39,7 +39,8 @@ export type HonestyFlagType =
   | "evidence_conflict"
   | "guideline_origin_mismatch"
   | "uncited_dose_removed"
-  | "uncited_statement_removed";
+  | "uncited_statement_removed"
+  | "claim_unsupported_removed";
 
 export interface HonestyFlag {
   flag_type: HonestyFlagType;

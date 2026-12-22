@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "groups": {
+    "mcg": ["mcg", "mcgs", "µg", "μg", "ug", "microgram", "micrograms", "microgramme", "microgrammes"],
+    "ng": ["ng", "nanogram", "nanograms", "nanogramme", "nanogrammes"],
+    "mg": ["mg", "mgs", "milligram", "milligrams", "milligramme", "milligrammes"],
+    "g": ["g", "gm", "gms", "gram", "grams", "gramme", "grammes"],
+    "kg": ["kg", "kgs", "kilogram", "kilograms"],
+    "mL": ["ml", "mls", "mL", "millilitre", "millilitres", "milliliter", "milliliters", "cc"],
+    "L": ["l", "L", "litre", "litres", "liter", "liters"],
+    "IU": ["iu", "ius", "international unit", "international units"],
+    "units": ["unit", "units"],
+    "mmol": ["mmol"],
+    "nmol": ["nmol", "nanomole", "nanomoles"],
+    "umol": ["µmol", "μmol", "umol", "micromol", "micromole", "micromoles"],
+    "mEq": ["meq", "mEq"]
+  }
+}
