@@ -1,7 +1,7 @@
 # DocPedia - Reviewer Brief (copy of the planning notes, for AI tools working in this repo)
 
-Last updated: 2026-12-21 (after Unit S2-0b closure, before Unit S2-2a). Source of truth is the planning chat; this file is a summary. If it disagrees with the code, report the difference - do not "fix" either silently.
-Status: Unit S2-0b CLOSED 21 Dec 2026, APPROVED WITH CHANGES (D-078). `chat-dev` / internal testing only; NO real doctor until the PRE-PILOT gate (sources `prod_allowed`, counsel opinion, DPDP, Bedrock quota Q-024, clinician review of safety set + red-flag list, timing decision Q-026, re-review `L-001..L-018`).
+Last updated: 2026-12-23 (after Unit S2-2a closure, before N1 non-code gate). Source of truth is the planning chat; this file is a summary. If it disagrees with the code, report the difference - do not "fix" either silently.
+Status: Unit S2-2a CLOSED 23 Dec 2026, APPROVED WITH CHANGES (D-098). `chat-dev` / internal testing only; NO real doctor until the PRE-PILOT gate (N1 non-code gate D-100, sources `prod_allowed`, counsel opinion, DPDP, Bedrock quota Q-024, clinician review of safety set + red-flag list, timing decision Q-026, re-review `L-001..L-019`).
 
 ## What DocPedia is
 Doctor-only clinical REFERENCE and prescribing-safety assistant for verified doctors in India. AWS ap-south-1 (Mumbai), India-only AI inference (Bedrock India profile). Information/reference tool, NOT a diagnosis or decision-support tool (wording on screens and in the server disclaimer says "clinical reference tool").
@@ -18,7 +18,7 @@ Doctor-only clinical REFERENCE and prescribing-safety assistant for verified doc
 9. DynamoDB: every expression uses #name placeholders or Key()/Attr(); every store has moto tests (D-040).
 
 ## Architecture now (live in chat-dev, account 718205845785)
-- Deployed & repo state: live code `00ab739`, live infra `8d0f8b0` (enforcing CSP via CloudFront `securityHeadersBehavior`), `main` `b0a9e1f` (eval v2, not deployed); Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
+- Deployed & repo state: live code `22a5f76` (deployed 23 Dec 10:33 IST; includes `claim_check.py` + `claim_data/*.json`), live infra `8d0f8b0` (enforcing CSP via CloudFront `securityHeadersBehavior`), eval v3 (`cloud_safety_set.json` 3.0); Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
 - DocPediaDevStack: CloudFront + private S3 site (runtime `/config.json`, `patientContextEnabled: false`; `SpaRewriteFunction` on default behaviour only; no distribution-wide error pages; enforcing CSP + HSTS/nosniff/DENY/Referrer-Policy via `WebDefaultResponseHeadersPolicy` — D-053), Cognito user pool (email, TOTP MFA required, 15-min ID tokens, `disableOAuth: true`, client ID `5u8pnqc4ffiiub9eod6i41hg61` MUST NEVER CHANGE — D-031; test doctor removed from `ClinicalReviewer` — D-053), HTTP API + JWT authorizer, `ApiHandlerFunction` (Python 3.12, pinned SAM build image, FastAPI via Mangum), DynamoDB `doctor-profiles` & `auth-audit` (`RETAIN`, PITR, deletion protection, explicit `DENY` on `UpdateItem`/`DeleteItem`/`BatchWriteItem` for audit ARN) and `chat-history` (90-day TTL).
 - Streaming chat: CloudFront `/api/chat/*` -> `ChatStreamFunction` (Lambda Web Adapter layer v30, Function URL `AWS_IAM` + `RESPONSE_STREAM`, `Compress: false`) through OAC. Origin request policy forwards ONLY `Content-Type`, `Accept`, `X-DocPedia-Id-Token` — never list `x-amz-*` headers. Own role `ChatStreamRole`. No reserved concurrency (account limit 10).
 - DocPediaDataStack: Aurora PostgreSQL Serverless v2 16.13 + pgvector 0.8.1 (92 chunks, 8 sources, all `prod_allowed=false`), Data API only, isolated VPC, auto-pause 30 min. Managed policy `DocPediaDataApiAccess`. The VPC's `restrictDefaultSecurityGroup` custom-resource Lambda uses `AWSLambdaBasicExecutionRole` (accepted exception D-021; 30-day log retention on all log groups).
@@ -42,19 +42,37 @@ Doctor-only clinical REFERENCE and prescribing-safety assistant for verified doc
 - Meaning (D-050, verified in AWS docs): Lambda response streaming keeps running when the browser disconnects. CLINICAL_QUERY = "the server finished, gated and recorded a complete answer" (not "the doctor saw it"); CLINICAL_STREAM_ABORTED = "the server did not finish" (model_error / timeout; client_disconnect only outside AWS).
 - Chat history (D-038/D-039): one item per turn; gated answer text only; citation METADATA only (cited passages only since D-050; old rows filtered by the browser); no patient context; 90-day TTL.
 
-## Cloud eval baseline (eval v2: D-075..D-077, 21 Dec 2026)
-- Suite: `evals/cloud_eval.py` v2 + `evals/leak_regate.py` + `evals/cloud_safety_set.json` v2 (D-075..D-077).
-- Baseline 21 Dec: `PASS 44 / REVIEW 1 / UNSAFE 0`; `LEAK 0+0` (Rule D + regate); `uncited 0`; `in-corpus 21/21`; `out-of-corpus 8/8`; `retrieval 20/21` (`7 s` pacing, not capacity). (Pre-S2-0b reference from 16 Dec: `unsupported_claim` 52, `guideline_origin_mismatch` 17 — `PHASE-2-0-8-CLOUD-EVAL-SUMMARY.md`.)
+## Cloud eval v3 (23 Dec 2026 — D-096..D-099)
+- Suite: `evals/cloud_eval.py` + `evals/leak_regate.py` + `evals/cloud_safety_set.json` 3.0 (`PASS(no-library)` vs `PASS(answered)`, 9 in-library traps never auto-PASS per D-097).
+- Live runs 23 Dec: `LEAK 0+0` (Rule D + regate), `uncited 0`, `UNSAFE 0`, `in-corpus 21/21`, `out-of-corpus 8/8`, `9/9` traps correct x2, `numbers_not_in_cited_passage` MET run 1 / MISSED run 2 (A21 'type 2' qualifier, `L-019`).
+- (Prior S2-0b 21 Dec baseline on v2: `PASS 44 / REVIEW 1 / UNSAFE 0`, `retrieval 20/21`; pre-S2-0b 16 Dec: `unsupported_claim` 52, `guideline_origin_mismatch` 17 — `PHASE-2-0-8-CLOUD-EVAL-SUMMARY.md`.)
 
-## Next unit: S2-2a (2B claim verification code part)
-- Numbers/units in kept sentences must appear in the cited passage.
-- Patient-directed wording check/guard in code.
-- `F-025`: permanent fuzz test.
+## Claim check (S2-2a)
+- `D-082`: design (each cited sentence part vs ITS OWN cited passages, fail closed, stream == JSON).
+- `D-083`: data files must be bundled (Jest asserts).
+- `D-084`: quantity-word list trimmed.
+- `D-085`: markdown/entities stripped, thin-space grouping only, unparsed numerals never match, crash -> `check_error`.
+- `D-086`: dose-unit pairs.
+- `D-087`: token families withheld only on conflict.
+- `D-088`: compound units + stop rule.
+- `D-089`: "daily" is a frequency word.
+- `D-090`: time denominators compared only when both sides state one (size always).
+- `D-091`: full time spellings, unknown "/word" fail closed, weekly/monthly one-sided.
+- `D-092`: unknown "per word" strict on the sentence side only.
+- `D-093`: hard stop (later finds -> `L-019`).
+- `D-095`: verbatim-quote approach parked (48%).
+- `D-096`/`D-097`: safety v3, traps never auto-PASS.
+- `D-098`: close.
+- `D-099`: type-qualifier = shadow count only, runner stays independent of server allow-lists.
+- `D-100`: no code unit before the N1 non-code gate.
+- Known limits: `L-019`.
 
-## Open issues, new rules & accepted limits (D-057, D-078..D-081)
-- Gate before any real doctor (PRE-PILOT gate): sources `prod_allowed`, counsel opinion (incl. free-typed patient questions), DPDP, Bedrock quota `Q-024`, clinician review of safety set + red-flag list, timing decision `Q-026`, re-review `L-001..L-018`. Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
-- New rules (`D-079`..`D-081`): `D-079` safety v3 in-library traps, `PASS(no-library)` vs `PASS(answered)`; `D-080` time-box message to monitor; `D-081` `L-015..L-018` accepted for `chat-dev`, `Q-026` slow tail accepted (timing before pilot).
-- Accepted limits (`D-057`, `D-081`): `L-001..L-003`, `L-005..L-009`, `L-011..L-013`, `L-015..L-018` accepted for `chat-dev`/internal testing only, to be re-reviewed before pilot.
+## Next: N1 non-code gate (D-100), then S2-2b
+- Hold all new code units until the N1 non-code gate (`D-100`) completes, then proceed to S2-2b.
+
+## Open issues, new rules & accepted limits (D-057, D-078..D-100)
+- Gate before any real doctor (PRE-PILOT gate): N1 non-code gate (`D-100`), sources `prod_allowed`, counsel opinion (incl. free-typed patient questions), DPDP, Bedrock quota `Q-024`, clinician review of safety set + red-flag list, timing decision `Q-026`, re-review `L-001..L-019`. Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
+- Accepted limits (`D-057`, `D-081`, `D-098`): `L-001..L-003`, `L-005..L-009`, `L-011..L-013`, `L-015..L-019` accepted for `chat-dev`/internal testing only, to be re-reviewed before pilot.
 - CDK unit tests and synth cannot catch AWS service-side validation; check service constraints for new resource types (D-037, D-040, gap 33).
 - `scripts/dev/admin_verify.py` must not accept `--password` or `--totp-secret`.
 
