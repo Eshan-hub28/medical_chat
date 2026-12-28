@@ -74,6 +74,15 @@ export class ScribeStack extends cdk.Stack {
     const httpApi = new apigwv2.HttpApi(this, 'ScribeHttpApi', {
       apiName: 'docpedia-scribe-dev-http-api',
       description: 'DocPedia Scribe SC-0 HTTP API (health endpoint only)',
+      createDefaultStage: false,
+    });
+
+    httpApi.addStage('DefaultStage', {
+      autoDeploy: true,
+      throttle: {
+        rateLimit: 5,
+        burstLimit: 10,
+      },
     });
 
     const scribeIntegration = new HttpLambdaIntegration(

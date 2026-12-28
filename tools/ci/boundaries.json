@@ -8,7 +8,9 @@
   "scribe_services": {
     "services/scribe": ["docpedia_scribe"]
   },
-  "shared_packages": ["docpedia_shared"],
+  "shared_packages": {
+    "packages/shared": ["docpedia_shared"]
+  },
   "ts_apps": {
     "chat": "infra",
     "scribe": "infra-scribe"

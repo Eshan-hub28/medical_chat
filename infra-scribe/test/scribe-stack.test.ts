@@ -45,6 +45,16 @@ describe('DocPedia Scribe SC-0 Stack (scribe-dev)', () => {
       CorsConfiguration: Match.absent(),
     });
 
+    template.resourceCountIs('AWS::ApiGatewayV2::Stage', 1);
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      StageName: '$default',
+      AutoDeploy: true,
+      DefaultRouteSettings: {
+        ThrottlingRateLimit: 5,
+        ThrottlingBurstLimit: 10,
+      },
+    });
+
     template.resourceCountIs('AWS::ApiGatewayV2::Route', 1);
     template.hasResourceProperties('AWS::ApiGatewayV2::Route', {
       RouteKey: 'GET /scribe/v0/health',
@@ -75,9 +85,9 @@ describe('DocPedia Scribe SC-0 Stack (scribe-dev)', () => {
     }
   });
 
-  test('3. has zero IAM policy statements with Action "*" or Resource "*"', () => {
+  test('3. has zero IAM policy statements with wildcard Action ("*" or ":*") or Resource "*"', () => {
     // ScribeLambdaRole uses scribeLogGroup.grantWrite(...) with no AWSLambdaBasicExecutionRole
-    // managed policy, so zero wildcard '*' actions or resources appear in any role or policy.
+    // managed policy, so zero wildcard actions or resources appear in any role or policy.
     const roles = template.findResources('AWS::IAM::Role');
     for (const [logicalId, role] of Object.entries(roles)) {
       expect({
@@ -97,7 +107,13 @@ describe('DocPedia Scribe SC-0 Stack (scribe-dev)', () => {
       for (const stmt of statements) {
         const actions = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
         for (const action of actions) {
-          expect({ logicalId, action }).not.toEqual({ logicalId, action: '*' });
+          const isWildcardAction =
+            typeof action === 'string' && (action === '*' || action.endsWith(':*'));
+          expect({ logicalId, action, isWildcardAction }).toEqual({
+            logicalId,
+            action,
+            isWildcardAction: false,
+          });
         }
         const resources = Array.isArray(stmt.Resource) ? stmt.Resource : [stmt.Resource];
         for (const res of resources) {

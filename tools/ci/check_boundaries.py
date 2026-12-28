@@ -1,4 +1,4 @@
-"""Data-driven cross-workstream import boundary checker (chat vs scribe)."""
+"""Data-driven cross-workstream import boundary checker (chat vs scribe vs shared)."""
 
 from __future__ import annotations
 
@@ -51,10 +51,67 @@ def _iter_source_files(root: Path, suffixes: frozenset[str]) -> list[Path]:
     return files
 
 
+def _path_is_within(candidate: Path, target_dir: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(target_dir.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_own_package_dirs(repo_root: Path, rel_dir: str, pkg_names: list[str]) -> list[Path]:
+    service_root = (repo_root / rel_dir).resolve()
+    dirs: list[Path] = []
+    for pkg in pkg_names:
+        candidate = service_root / pkg
+        dirs.append(candidate if candidate.is_dir() else service_root)
+    return dirs
+
+
+def _extract_dynamic_import_spec(node: ast.Call) -> tuple[str | None, str | None]:
+    func = node.func
+    is_dynamic = (
+        (isinstance(func, ast.Name) and func.id in {"__import__", "import_module"})
+        or (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and (
+                (func.value.id == "importlib" and func.attr == "import_module")
+                or (func.value.id == "builtins" and func.attr == "__import__")
+            )
+        )
+    )
+    if not is_dynamic:
+        return None, None
+
+    name_arg: ast.expr | None = node.args[0] if node.args else None
+    if name_arg is None:
+        for kw in node.keywords:
+            if kw.arg == "name":
+                name_arg = kw.value
+                break
+    if not (isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)):
+        return None, None
+
+    pkg_arg: ast.expr | None = node.args[1] if len(node.args) >= 2 else None
+    if pkg_arg is None:
+        for kw in node.keywords:
+            if kw.arg == "package":
+                pkg_arg = kw.value
+                break
+    pkg_val = (
+        pkg_arg.value
+        if isinstance(pkg_arg, ast.Constant) and isinstance(pkg_arg.value, str)
+        else None
+    )
+    return name_arg.value, pkg_val
+
+
 def _check_py_file(
     path: Path,
     *,
     repo_root: Path,
+    own_package_dirs: list[Path],
     forbidden_top: set[str],
     forbidden_service_dirs: set[str],
     allowed_shared: set[str],
@@ -80,33 +137,71 @@ def _check_py_file(
             return dotted
         return None
 
+    def _is_in_own_package(target: Path) -> bool:
+        return any(_path_is_within(target, pkg_dir) for pkg_dir in own_package_dirs)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 hit = _is_forbidden_dotted(alias.name)
                 if hit:
                     violations.append(f"{rel}:{node.lineno}: forbidden import '{hit}'")
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            if node.module == "services":
-                for alias in node.names:
-                    if alias.name in forbidden_service_dirs:
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                if node.module == "services":
+                    for alias in node.names:
+                        if alias.name in forbidden_service_dirs:
+                            violations.append(
+                                f"{rel}:{node.lineno}: forbidden import 'services.{alias.name}'"
+                            )
+                else:
+                    hit = _is_forbidden_dotted(node.module)
+                    if hit:
+                        violations.append(f"{rel}:{node.lineno}: forbidden import '{hit}'")
+            elif node.level >= 1:
+                dots = "." * node.level
+                raw_spec = f"{dots}{node.module or ''}"
+                if node.level - 1 >= len(path.parents):
+                    violations.append(
+                        f"{rel}:{node.lineno}: forbidden relative import outside package '{raw_spec}'"
+                    )
+                    continue
+                base_dir = path.parents[node.level - 1]
+                targets: list[Path] = []
+                if node.module:
+                    targets.append(base_dir.joinpath(*node.module.split(".")))
+                elif node.names:
+                    for alias in node.names:
+                        if alias.name == "*":
+                            targets.append(base_dir)
+                        else:
+                            targets.append(base_dir / alias.name.split(".")[0])
+                else:
+                    targets.append(base_dir)
+
+                for target in targets:
+                    if not _is_in_own_package(target):
                         violations.append(
-                            f"{rel}:{node.lineno}: forbidden import 'services.{alias.name}'"
+                            f"{rel}:{node.lineno}: forbidden relative import outside package '{raw_spec}'"
                         )
-            else:
-                hit = _is_forbidden_dotted(node.module)
+                        break
+        elif isinstance(node, ast.Call):
+            dyn_name, dyn_pkg = _extract_dynamic_import_spec(node)
+            if dyn_name is None:
+                continue
+            candidates = [dyn_name]
+            if dyn_pkg:
+                candidates.append(dyn_pkg)
+            for candidate in candidates:
+                cleaned = candidate.lstrip(".")
+                if not cleaned:
+                    continue
+                hit = _is_forbidden_dotted(cleaned)
                 if hit:
-                    violations.append(f"{rel}:{node.lineno}: forbidden import '{hit}'")
+                    violations.append(f"{rel}:{node.lineno}: forbidden dynamic import '{candidate}'")
+                    break
 
     return violations
-
-
-def _path_is_within(candidate: Path, target_dir: Path) -> bool:
-    try:
-        candidate.resolve().relative_to(target_dir.resolve())
-        return True
-    except ValueError:
-        return False
 
 
 def _check_ts_dir(
@@ -144,11 +239,18 @@ def find_boundary_violations(
     *,
     config_path: Path = DEFAULT_BOUNDARIES_PATH,
 ) -> list[str]:
-    """Return sorted human-readable boundary violations across Python and TypeScript apps."""
+    """Return human-readable boundary violations across Python, shared, and TS apps."""
     cfg = load_boundaries(config_path)
     chat_map: dict[str, list[str]] = dict(cfg["chat_services"])  # type: ignore[arg-type]
     scribe_map: dict[str, list[str]] = dict(cfg["scribe_services"])  # type: ignore[arg-type]
-    allowed_shared: set[str] = set(cfg["shared_packages"])  # type: ignore[arg-type]
+    raw_shared = cfg["shared_packages"]
+    if isinstance(raw_shared, dict):
+        shared_map: dict[str, list[str]] = dict(raw_shared)  # type: ignore[arg-type]
+    else:
+        shared_map = {}
+        allowed_shared = set(raw_shared)  # type: ignore[arg-type]
+    if shared_map:
+        allowed_shared = {pkg for pkgs in shared_map.values() for pkg in pkgs}
     ts_apps: dict[str, str] = dict(cfg["ts_apps"])  # type: ignore[arg-type]
 
     chat_top_names = {pkg for pkgs in chat_map.values() for pkg in pkgs}
@@ -158,13 +260,26 @@ def find_boundary_violations(
 
     violations: list[str] = []
 
+    # 0. Verify every folder configured in boundaries.json exists
+    configured_dirs = [
+        *chat_map.keys(),
+        *scribe_map.keys(),
+        *shared_map.keys(),
+        *(str(v) for v in ts_apps.values()),
+    ]
+    for rel_dir in configured_dirs:
+        if not (repo_root / rel_dir).is_dir():
+            violations.append(f"{rel_dir}: configured boundary folder does not exist")
+
     # 1. Scribe Python code must not import any chat service module
-    for rel_dir in scribe_map:
+    for rel_dir, pkg_names in scribe_map.items():
+        own_pkg_dirs = _resolve_own_package_dirs(repo_root, rel_dir, pkg_names)
         for py_file in _iter_source_files(repo_root / rel_dir, frozenset({".py"})):
             violations.extend(
                 _check_py_file(
                     py_file,
                     repo_root=repo_root,
+                    own_package_dirs=own_pkg_dirs,
                     forbidden_top=chat_top_names,
                     forbidden_service_dirs=chat_service_dirs,
                     allowed_shared=allowed_shared,
@@ -172,19 +287,38 @@ def find_boundary_violations(
             )
 
     # 2. Chat Python code must not import any scribe module
-    for rel_dir in chat_map:
+    for rel_dir, pkg_names in chat_map.items():
+        own_pkg_dirs = _resolve_own_package_dirs(repo_root, rel_dir, pkg_names)
         for py_file in _iter_source_files(repo_root / rel_dir, frozenset({".py"})):
             violations.extend(
                 _check_py_file(
                     py_file,
                     repo_root=repo_root,
+                    own_package_dirs=own_pkg_dirs,
                     forbidden_top=scribe_top_names,
                     forbidden_service_dirs=scribe_service_dirs,
                     allowed_shared=allowed_shared,
                 )
             )
 
-    # 3. TypeScript CDK apps must never import across infra <-> infra-scribe
+    # 3. Shared packages must import NEITHER chat modules NOR docpedia_scribe
+    shared_forbidden_top = chat_top_names | scribe_top_names
+    shared_forbidden_dirs = chat_service_dirs | scribe_service_dirs
+    for rel_dir, pkg_names in shared_map.items():
+        own_pkg_dirs = _resolve_own_package_dirs(repo_root, rel_dir, pkg_names)
+        for py_file in _iter_source_files(repo_root / rel_dir, frozenset({".py"})):
+            violations.extend(
+                _check_py_file(
+                    py_file,
+                    repo_root=repo_root,
+                    own_package_dirs=own_pkg_dirs,
+                    forbidden_top=shared_forbidden_top,
+                    forbidden_service_dirs=shared_forbidden_dirs,
+                    allowed_shared=allowed_shared,
+                )
+            )
+
+    # 4. TypeScript CDK apps must never import across infra <-> infra-scribe
     chat_ts_name = str(ts_apps["chat"])
     scribe_ts_name = str(ts_apps["scribe"])
     chat_ts_dir = repo_root / chat_ts_name
