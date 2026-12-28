@@ -1,0 +1,16 @@
+{
+  "chat_services": {
+    "services/api": ["app"],
+    "services/orchestrator": ["orchestrator"],
+    "services/tools": ["tools"],
+    "services/ingestion": ["ingestion"]
+  },
+  "scribe_services": {
+    "services/scribe": ["docpedia_scribe"]
+  },
+  "shared_packages": ["docpedia_shared"],
+  "ts_apps": {
+    "chat": "infra",
+    "scribe": "infra-scribe"
+  }
+}

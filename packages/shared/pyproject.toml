@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "docpedia-shared"
+version = "0.0.0"
+description = "Shared utilities explicitly needed by both DocPedia chat and scribe workstreams"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.setuptools]
+packages = ["docpedia_shared"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

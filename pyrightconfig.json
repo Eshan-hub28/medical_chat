@@ -8,6 +8,10 @@
     {
       "root": "services/api",
       "extraPaths": ["services/api", "services"]
+    },
+    {
+      "root": "services/scribe",
+      "extraPaths": ["services/scribe", "packages/shared"]
     }
   ]
 }

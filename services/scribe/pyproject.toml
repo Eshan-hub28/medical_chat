@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "docpedia-scribe"
+version = "0.0.0"
+description = "DocPedia Scribe clinical documentation module (SC-0 skeleton)"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.165.2",
+    "mangum==0.22.0",
+    "pydantic==2.14.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx==0.29.0",
+    "pytest==8.4.2",
+    "ruff==0.17.6",
+]
+
+[tool.setuptools]
+packages = ["docpedia_scribe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pyrefly]
+python-version = "3.12"
+search-path = [".", "../../packages/shared"]
+site-package-path = ["../api/.venv/Lib/site-packages"]
+skip-interpreter-query = true
