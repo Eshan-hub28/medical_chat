@@ -16,6 +16,7 @@ Doctor-only clinical REFERENCE and prescribing-safety assistant for verified doc
 7. Do not deploy or change AWS. The human deploys after a reviewed `cdk diff`. Code deploys and infra deploys are separate (D-045).
 8. The human uses Windows PowerShell: give PowerShell or Python commands with the folder named. `cdk diff` takes no `--all`; `cdk deploy --all` is valid.
 9. DynamoDB: every expression uses #name placeholders or Key()/Attr(); every store has moto tests (D-040).
+10. Scribe code is in services/scribe and infra-scribe; deployed only to scribe-dev; no cross-imports with chat (D-102, D-107).
 
 ## Architecture now (live in chat-dev, account 718205845785)
 - Deployed & repo state: live code `22a5f76` (deployed 23 Dec 10:33 IST; includes `claim_check.py` + `claim_data/*.json`), live infra `8d0f8b0` (enforcing CSP via CloudFront `securityHeadersBehavior`), eval v3 (`cloud_safety_set.json` 3.0); Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).

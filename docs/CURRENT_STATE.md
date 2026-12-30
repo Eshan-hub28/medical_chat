@@ -44,3 +44,10 @@
   - `D-056`: Second reviewer may be skipped ONLY if Claude read every changed line, change is `<~15 lines` or test tooling only, and touches none of: number gate, claim check, honesty flags, patient-context detection, login/verification, IAM, audit writes, history writes.
   - `D-057`/`D-081`/`D-098`: Accepted limits `L-001..L-003`, `L-005..L-009`, `L-011..L-013`, `L-015..L-019` for `chat-dev`/internal testing only; re-review before pilot.
 - **PRE-PILOT Gate / Open Items:** **N1 non-code gate (`D-100`)** before **S2-2b**; sources `prod_allowed` (all 92 chunks `prod_allowed=false`), counsel opinion (incl. free-typed patient questions), DPDP, Bedrock quota `Q-024`, clinician review of safety set + red-flag list, timing decision `Q-026`, re-review `L-001..L-019`; Off-laptop copy: private GitHub repo `github.com/Eshan-hub28/medical_chat` (`D-060`; push after every accepted commit; CI green).
+
+## 6. Scribe (SC-0, 29 Dec 2026)
+- **Separate account & stack:** `scribe-dev` `411169560189` (`ap-south-1`); separate CDK app `infra-scribe` pinned to it; stack `ScribeDevStack`; only route `GET /scribe/v0/health`; throttle 5 rps / burst 10.
+- **Deploy:** `cd infra-scribe; npx cdk diff --profile scribe-dev` (reviewed first); `npx cdk deploy --profile scribe-dev`. Never `cdk bootstrap` `scribe-dev` with `--trust 718205845785`.
+- **Boundary enforcement:** `tools/ci/check_boundaries.py` enforces that chat and scribe never import each other, and `packages/shared` imports neither. CI currently runs only on pushes to `main` (`F-032`, next task).
+- **Known:** `F-030` chat Lambdas package `services/scribe` (fix before next chat deploy); `F-031` scribe lock file.
+- **Decisions:** `D-101..D-110` (see the Project's `decisions.md`).
